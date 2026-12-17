@@ -1,0 +1,132 @@
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ocean_notes'))
+from markdown_notes import decode, encode, inline, preview_line
+from storage import Store
+import layout
+
+
+class NotesTests(unittest.TestCase):
+    def test_round_trip_and_unknown_metadata(self):
+        note = dict(id='abc', title='Песок\nи вода', content='*Волна*\n---\n🪸\n', extra='data')
+        self.assertEqual(decode(encode(note)), {k: v for k, v in note.items() if k != 'id'})
+
+    def test_migration_preserves_backup_and_does_not_resurrect_deleted_notes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            legacy = Path(directory) / 'islands.json'
+            original = dict(id='abc', title='Прилив', content='Hello', color='#abc123',
+                            x=2, z=-3, created=1, modified=4, extra='keep')
+            payload = json.dumps({'islands': [original]}, ensure_ascii=False)
+            legacy.write_text(payload, encoding='utf-8')
+            store = Store(directory)
+            migrated = store.get('abc')
+            self.assertEqual(migrated['extra'], 'keep')
+            # Sand colour is owned by the archipelago; migrated notes are normalised.
+            self.assertEqual(migrated['color'], store.folder_color(''))
+            store.update('abc', content='*new text*')
+            self.assertEqual(Store(directory).get('abc')['extra'], 'keep')
+            self.assertEqual(legacy.read_text(encoding='utf-8'), payload)
+            self.assertTrue(store.remove('abc'))
+            self.assertEqual(Store(directory).islands, [])
+            self.assertFalse(Store(directory).first_run)
+
+    def test_failed_atomic_save_does_not_change_note(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            note = store.add(content='original')
+            with patch('storage.os.replace', side_effect=OSError('disk failure')):
+                with self.assertRaises(OSError):
+                    store.update(note['id'], content='not saved')
+            self.assertEqual(note['content'], 'original')
+            self.assertEqual(Store(directory).get(note['id'])['content'], 'original')
+            self.assertEqual(len(list(store.notes_dir.iterdir())), 1)
+
+    def test_preview_combines_styles_and_leaves_html_inert(self):
+        source = '<span style="color:#246868"><span style="font-family:DejaVu Serif">*water*</span></span>'
+        self.assertEqual([(chunk, tags) for chunk, tags in inline(source) if chunk],
+                         [('water', ('color:#246868', 'font-family:DejaVu Serif', 'italic'))])
+        literal = '<img src="https://example.com/test">'
+        self.assertEqual(''.join(chunk for chunk, _ in inline(literal)), literal)
+
+    def test_malformed_markdown_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            path = store.notes_dir / 'broken.md'
+            path.write_text('not a note', encoding='utf-8')
+            with self.assertRaises(OSError):
+                Store(directory)
+            self.assertEqual(path.read_text(encoding='utf-8'), 'not a note')
+
+    def test_folders_are_real_directories_and_notes_move_between_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            folder = store.create_folder('Работа')
+            note = store.add(title='План', content='x', folder=folder, kind='catalog')
+            in_folder = store.notes_dir / folder / f'{note["id"]}.md'
+            self.assertTrue(in_folder.exists())
+            self.assertIn('folder: "Работа"', in_folder.read_text(encoding='utf-8'))
+            self.assertEqual(Store(directory).get(note['id'])['folder'], folder)
+
+            store.update(note['id'], folder='')
+            self.assertFalse(in_folder.exists())
+            at_root = store.notes_dir / f'{note["id"]}.md'
+            self.assertTrue(at_root.exists())
+            self.assertNotIn('folder:', Store(directory).get(note['id']))
+
+            moved = Store(directory).update(note['id'], folder=folder)
+            self.assertEqual(moved['folder'], folder)
+            self.assertTrue((store.notes_dir / folder / f'{note["id"]}.md').exists())
+
+    def test_catalog_delete_detaches_children_and_keeps_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            folder = store.create_folder('Дом')
+            parent = store.add(title='Каталог', folder=folder, kind='catalog')
+            child = store.add(title='Полка', folder=folder, parent=parent['id'])
+            self.assertTrue(store.remove(parent['id']))
+            self.assertEqual(store.get(child['id'])['parent'], '')
+            self.assertTrue(Store(directory).get(child['id']))
+            self.assertIsNone(Store(directory).get(parent['id']))
+
+    def test_archipelago_colours_persist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            folder = store.create_folder('Учёба', '#dbe8f4')
+            self.assertEqual(store.folder_color(folder), '#dbe8f4')
+            reloaded = Store(directory)
+            self.assertEqual(reloaded.folder_color(folder), '#dbe8f4')
+            reloaded.set_folder_color(folder, '#f2d9df')
+            self.assertEqual(Store(directory).folder_color(folder), '#f2d9df')
+
+    def test_layout_keeps_one_folder_close_and_separates_archipelagos(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            work = store.create_folder('Работа')
+            home = store.create_folder('Дом')
+            first = store.add(title='A', folder=work)
+            second = store.add(title='B', folder=work)
+            third = store.add(title='C', folder=home)
+            layout.arrange(store)
+            first, second, third = (store.get(n['id']) for n in (first, second, third))
+            inside_work = math.hypot(first['x'] - second['x'], first['z'] - second['z'])
+            between = math.hypot(first['x'] - third['x'], first['z'] - third['z'])
+            self.assertLess(inside_work, between)
+
+    def test_preview_line_recognises_common_markdown_blocks(self):
+        self.assertEqual(preview_line('## Заголовок')['kind'], 'heading')
+        self.assertEqual(preview_line('## Заголовок')['level'], 2)
+        task = preview_line('  - [x] Готово')
+        self.assertEqual((task['kind'], task['done'], task['indent']), ('task', True, 2))
+        self.assertEqual(preview_line('> цитата')['kind'], 'quote')
+        self.assertEqual(preview_line('- пункт')['kind'], 'bullet')
+        self.assertEqual(preview_line('---')['kind'], 'rule')
+
+
+if __name__ == '__main__':
+    unittest.main()

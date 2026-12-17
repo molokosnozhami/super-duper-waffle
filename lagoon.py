@@ -1,0 +1,1027 @@
+"""Single-window desktop shell for the interactive OpenGL lagoon."""
+from __future__ import annotations
+
+from hashlib import blake2s
+from html import escape
+import math
+import importlib.util
+import os
+import sys
+import sysconfig
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+# Use the distro Qt bindings in the project venv when they are available.
+if importlib.util.find_spec('PyQt6') is None and sys.prefix != sys.base_prefix:
+    sys.path.append(sysconfig.get_path('platlib', vars={'base': sys.base_prefix,
+                                                        'platbase': sys.base_exec_prefix}))
+
+try:
+    import numpy as np
+    from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
+    from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QIcon,
+                             QImage, QKeySequence, QLinearGradient, QPainter, QPen,
+                             QPixmap, QShortcut, QSurfaceFormat)
+    from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+    from PyQt6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QFrame, QGraphicsDropShadowEffect,
+                                 QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+                                 QFileDialog, QPlainTextEdit, QPushButton, QStackedWidget, QTextBrowser,
+                                 QToolButton, QVBoxLayout, QWidget)
+    from renderer import OceanRenderer, look_at, perspective
+except ImportError as exc:
+    if __name__ != '__main__':
+        raise
+    print(f'Could not load 3D dependencies: {exc}', file=sys.stderr)
+    raise SystemExit(75) from exc
+
+from islandgen import island_growth, island_scale, island_meshes
+from markdown_notes import FONTS, inline, preview_line, render_markdown, markdown_completion
+import layout as archipelago_layout
+from storage import PASTELS, STRUCTURE_LABELS, Store
+
+INK = '#21363b'
+FOV = math.radians(55)
+STYLE = '''
+QMainWindow, QWidget#shell { background: #edf2ed; color: #21363b; }
+QWidget { color: #21363b; }
+QFrame#sidebar { background: #edf2ed; border-right: 1px solid #d8e3df; }
+QFrame#toolbar { background: #eaf2ef; border-bottom: 1px solid #d3e2df; }
+QPushButton, QComboBox { background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #fbfdf7,stop:1 #e5eeea);
+ border: 1px solid #d5e1db; border-top-color: #ffffff; border-radius: 10px; padding: 8px 12px; }
+QPushButton:hover { background: #f9fcf6; }
+QPushButton:pressed, QPushButton:checked { background: #dce7e4; border-top-color: #c5d4cf; border-bottom-color: #f9fcf7; }
+QPushButton:focus, QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus { border: 1px solid #438b89; }
+QPushButton[rail="true"] { text-align: left; }
+QLineEdit { background: #dce7e4; border: 1px solid #d0ded9; border-top-color: #bdceca;
+ border-bottom-color: #f7fcf5; border-radius: 9px; padding: 8px 12px; selection-background-color: #23767b; }
+QPlainTextEdit, QTextBrowser { background: #fbfcf5; border: 1px solid #ccdcd6; border-radius: 11px; padding: 12px; }
+'''
+
+
+def button(text, action, rail=False):
+    b = QPushButton(text)
+    b.setProperty('rail', rail)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    b.clicked.connect(action)
+    shadow = QGraphicsDropShadowEffect(b)
+    shadow.setBlurRadius(10)
+    shadow.setOffset(0, 3)
+    shadow.setColor(QColor(56, 89, 81, 44))
+    b.setGraphicsEffect(shadow)
+    return b
+
+
+def snippet(content):
+    return ' '.join(''.join(piece for piece, _ in inline(content[:800])).split())
+
+
+class Lagoon(QOpenGLWidget):
+    def __init__(self, host):
+        super().__init__()
+        self.host = host
+        self.renderer = OceanRenderer()
+        self.meshes = {}
+        self.cards = []
+        self.view_projection = None
+        self.overlay = CardOverlay(self)
+        self.query = ''
+        self.folder_filter = None
+        self.phase = 0.
+        self.paused = False
+        self.last = time.monotonic()
+        self.target = np.zeros(3)
+        self.distance = 33.
+        self.yaw = -.10
+        self.pitch = 1.18
+        self.drag = None
+        self.frame_pending = True
+        self.geometry_dirty = True
+        self.failed = None
+        self.failure_reported = False
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.clock = QTimer(self, interval=30)
+        self.clock.timeout.connect(self.tick)
+        self.clock.start()
+        self.setAccessibleName("Карта островов")
+
+    def tick(self):
+        now = time.monotonic()
+        if not self.paused and self.isVisible():
+            self.phase += min(now - self.last, .09)
+            self.update()
+        self.last = now
+
+    def initializeGL(self):
+        try:
+            self.renderer = OceanRenderer()
+            self.renderer.init_gl()
+            self.geometry_dirty = True
+        except Exception as exc:
+            self.failed = str(exc)
+            QTimer.singleShot(0, lambda: self.host.graphics_failed() if self.failed else None)
+
+    def resizeGL(self, _width, _height):
+        self.overlay.setGeometry(self.rect())
+        if not self.drag:
+            self.frame_pending = True
+
+    def matching(self, note):
+        if self.folder_filter is not None and (note.get('folder') or '') != self.folder_filter:
+            return False
+        return not self.query or self.query in (note['title'] + '\n' + note['content']).casefold()
+
+    def frame(self):
+        islands = self.host.store.islands
+        self.target[:] = 0
+        self.yaw, self.pitch = -.10, 1.18
+        self.distance = 30.
+        if islands:
+            for k, coord in ((0, 'x'), (2, 'z')):
+                values = [n[coord] for n in islands]
+                self.target[k] = (min(values) + max(values)) / 2
+            forward = np.array([math.sin(self.yaw), math.cos(self.yaw)])
+            right = np.array([forward[1], -forward[0]])
+            points = np.array([(n['x'], n['z']) for n in islands]) - self.target[[0, 2]]
+            aspect = max(self.width(), 1) / max(self.height(), 1)
+            half_h = max(np.abs(points @ forward)) * math.sin(self.pitch) + 5.3
+            half_w = max(np.abs(points @ right)) + 5.3
+            self.distance = max(22., max(half_h, half_w / aspect) / math.tan(FOV / 2) * 1.14)
+        self.frame_pending = False
+        self.update()
+
+    def camera(self):
+        c = math.cos(self.pitch)
+        offset = self.distance * np.array([math.sin(self.yaw) * c, math.sin(self.pitch), math.cos(self.yaw) * c])
+        return self.target + offset
+
+    def paintGL(self):
+        if self.failed:
+            return
+        try:
+            self.draw_frame()
+        except Exception as exc:
+            self.failed = str(exc)
+            QTimer.singleShot(0, lambda: self.host.graphics_failed() if self.failed else None)
+
+    def draw_frame(self):
+        if self.frame_pending:
+            self.frame()
+        if self.geometry_dirty:
+            batch = {}
+            for n in self.host.store.islands:
+                iid = n['id']
+                color = self.host.store.folder_color(n.get('folder', ''))
+                kind = n.get('kind', 'note')
+                structure = n.get('structure', 'none') if kind == 'catalog' else 'none'
+                content_len = len(n.get('content', '')) + len(n.get('title', ''))
+                growth = island_growth(content_len)
+                sig = (color, kind, structure, content_len)
+                if iid not in self.meshes or self.meshes[iid][0] != sig:
+                    seed = int.from_bytes(blake2s(iid.encode(), digest_size=4).digest(), 'big')
+                    self.meshes[iid] = sig, island_meshes(color, seed, kind=kind,
+                                                          structure=structure,
+                                                          content_len=content_len)
+                batch[iid] = self.meshes[iid]
+            self.meshes = batch
+            self.renderer.upload_islands({iid: item[1] for iid, item in batch.items()})
+            self.geometry_dirty = False
+        w, h = max(self.width(), 1), max(self.height(), 1)
+        ratio = self.devicePixelRatioF()
+        self.renderer.width, self.renderer.height = round(w*ratio), round(h*ratio)
+        self.renderer.set_viewport()
+        eye = self.camera()
+        islands = self.host.store.islands
+        scales = {n['id']: island_scale(
+            len(n.get('content', '')) + len(n.get('title', '')), n.get('kind', 'note'), base=2.1
+        ) for n in islands}
+        from OpenGL.GL import (glDisable, glDepthMask, glColorMask, glUseProgram,
+                               GL_SCISSOR_TEST, GL_BLEND, GL_TRUE)
+        glDisable(GL_SCISSOR_TEST)
+        glDisable(GL_BLEND)
+        glDepthMask(GL_TRUE)
+        glColorMask(True, True, True, True)
+        self.renderer.render(self.phase, eye, self.target, islands, self.host.selected, scales, {}, lagoon=True)
+        vp = perspective(FOV, self.renderer.width/self.renderer.height, .1, 850.) @ look_at(eye, self.target, (0,1,0))
+        glUseProgram(0)
+        self.view_projection = vp
+        self.overlay.update()
+
+    def mousePressEvent(self, event):
+        self.setFocus()
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            self.drag = event.button(), event.position(), event.position()
+
+    def mouseMoveEvent(self, event):
+        if not self.drag:
+            return
+        which, start, last = self.drag
+        delta = event.position()-last
+        self.drag = which, start, event.position()
+        if which == Qt.MouseButton.RightButton:
+            self.yaw -= delta.x()*.006
+            self.pitch = min(1.52,max(.82,self.pitch+delta.y()*.006))
+        elif (event.position()-start).manhattanLength() > 5:
+            s = self.distance / max(self.height(), 1)
+            c, a = math.cos(self.yaw), math.sin(self.yaw)
+            self.target += np.array([-c*delta.x()+a*delta.y(),0,a*delta.x()+c*delta.y()])*s
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        drag, self.drag = self.drag, None
+        if drag and drag[0] == Qt.MouseButton.LeftButton and (event.position()-drag[1]).manhattanLength() <= 5:
+            for box, iid in reversed(self.cards):
+                if box.contains(event.position()):
+                    self.host.open_note(iid)
+                    break
+
+    def wheelEvent(self, event):
+        self.distance = min(390.,max(8.,self.distance*math.exp(-event.angleDelta().y()/900)))
+        self.update()
+
+
+class CardOverlay(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+
+    def paintEvent(self, _event):
+        lagoon = self.parentWidget()
+        vp = lagoon.view_projection
+        if vp is None:
+            return
+        w, h = self.width(), self.height()
+        lagoon.cards = []
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            title_font = QFont('Noto Sans', 10, QFont.Weight.DemiBold)
+            body_font = QFont('Noto Sans', 9)
+            body_metrics = QFontMetrics(body_font)
+            visible = [n for n in lagoon.host.store.islands if lagoon.matching(n)]
+            positions = {}
+            for n in visible:
+                clip = vp @ np.array([n['x'], .65, n['z'], 1.])
+                if clip[3] <= 0:
+                    continue
+                x, y = (clip[0]/clip[3]+1)*w/2, (1-clip[1]/clip[3])*h/2
+                if 0 <= x <= w and 0 <= y <= h:
+                    positions[n['id']] = (x, y)
+            # Visible tether lines connect subordinate notes to their catalog.
+            for n in visible:
+                parent = n.get('parent')
+                if parent in positions and n['id'] in positions:
+                    x1, y1 = positions[parent]
+                    x2, y2 = positions[n['id']]
+                    color = QColor(lagoon.host.store.folder_color(n.get('folder', '')))
+                    color.setAlpha(210)
+                    p.setPen(QPen(color, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor('#fff4cf'))
+                    p.drawEllipse(QPointF((x1+x2)/2, (y1+y2)/2), 2.5, 2.5)
+            for n in visible:
+                if n['id'] not in positions:
+                    continue
+                x, y = positions[n['id']]
+                title = n['title'].strip().splitlines()[0] if n['title'].strip() else 'Без названия'
+                if n.get('kind') == 'catalog':
+                    title = '★ ' + title
+                folder = n.get('folder') or ''
+                body = snippet(n['content'])
+                if folder:
+                    body = f'[{folder}] ' + body
+                width = min(188, max(116, w*.19))
+                lines = []
+                remaining = body.split()
+                while remaining and len(lines) < 2:
+                    line = remaining.pop(0)
+                    while remaining and body_metrics.horizontalAdvance(line+' '+remaining[0]) <= width-21:
+                        line += ' '+remaining.pop(0)
+                    lines.append(body_metrics.elidedText(line+('…' if remaining and len(lines)==1 else ''), Qt.TextElideMode.ElideRight, int(width-21)))
+                height = 30 + 15*len(lines)
+                box = QRectF(max(5,min(w-width-5,x-width/2)), max(5,min(h-height-5,y-height*.52)), width, height)
+                for expansion, alpha in ((7, 13), (4, 22), (1, 40)):
+                    shadow = box.adjusted(-expansion, -expansion, expansion, expansion).translated(0, 4)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(36,65,55,alpha))
+                    p.drawRoundedRect(shadow, 11, 11)
+                fill = QLinearGradient(box.topLeft(), box.bottomRight())
+                fill.setColorAt(0, QColor('#fffbed'))
+                fill.setColorAt(1, QColor('#f7eacd'))
+                p.setBrush(fill)
+                p.setPen(QPen(QColor('#218985' if n['id']==lagoon.host.selected else '#fff9e7'), 1.5))
+                p.drawRoundedRect(box, 9, 9)
+                # A small sand-coloured strip makes the archipelago obvious.
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(lagoon.host.store.folder_color(folder)))
+                p.drawRoundedRect(QRectF(box.x()+2, box.y()+4, 4, box.height()-8), 2, 2)
+                p.setPen(QColor(INK))
+                p.setFont(title_font)
+                elided = QFontMetrics(title_font).elidedText(title, Qt.TextElideMode.ElideRight, int(width-21))
+                p.drawText(QPointF(box.x()+11,box.y()+19),elided)
+                p.setFont(body_font)
+                for i, line in enumerate(lines):
+                    p.drawText(QPointF(box.x()+11,box.y()+35+i*15),line)
+                lagoon.cards.append((box, n['id']))
+        finally:
+            p.end()
+
+
+def color_icon(color):
+    pix = QPixmap(14, 14)
+    pix.fill(QColor(color))
+    return QIcon(pix)
+
+
+class NotePane(QWidget):
+    ROOT_FOLDER = 'Без архипелага'
+    NO_PARENT = '— без каталога —'
+
+    def __init__(self, host, note):
+        super().__init__()
+        self.host, self.iid = host, note['id']
+        self.saved_parent = note.get('parent', '')
+        self.ready = False
+        self.layout = QVBoxLayout(self)
+        self.layout.setContentsMargins(28, 21, 28, 20)
+        self.title = QLineEdit(note['title'], placeholderText='Название острова')
+        self.title.setFont(QFont('Noto Sans', 17, QFont.Weight.DemiBold))
+        self.layout.addWidget(self.title)
+
+        meta = QHBoxLayout()
+        meta.addWidget(QLabel('Архипелаг:'))
+        self.folder = QComboBox()
+        self.folder.setMinimumWidth(150)
+        meta.addWidget(self.folder)
+        meta.addWidget(button('+', self.add_folder))
+        self.catalog = QCheckBox('Запись-каталог')
+        self.catalog.setChecked(note.get('kind') == 'catalog')
+        meta.addWidget(self.catalog)
+        meta.addStretch()
+        self.layout.addLayout(meta)
+
+        parent_row = QHBoxLayout()
+        parent_row.addWidget(QLabel('Подчинён каталогу:'))
+        self.parent = QComboBox()
+        self.parent.setMinimumWidth(220)
+        parent_row.addWidget(self.parent)
+        parent_row.addStretch()
+        self.layout.addLayout(parent_row)
+
+        tools = QHBoxLayout()
+        tools.addWidget(button('Курсив', lambda: self.wrap('*','*')))
+        fonts = QComboBox()
+        fonts.addItems(['Шрифт', *FONTS])
+        fonts.activated.connect(lambda i: self.font_choice(fonts,i))
+        tools.addWidget(fonts)
+        tools.addWidget(button('Цвет текста', self.pick_color))
+        self.toggle = button('Просмотр', self.preview)
+        tools.addWidget(self.toggle)
+        menu_button = QToolButton(text='Вставка ▾')
+        menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        insert_menu = QMenu(menu_button)
+        insert_items = (
+            ('Ссылка', lambda: self.wrap('[текст](', ')')),
+            ('Изображение из файла…', self.insert_image),
+            ('Таблица', self.insert_table),
+            ('Блок кода', self.insert_code_block),
+            ('Цитата', lambda: self.prefix_lines('> ')),
+            ('Маркированный список', lambda: self.prefix_lines('- ')),
+            ('Нумерованный список', lambda: self.prefix_lines('1. ')),
+            ('Задача', lambda: self.prefix_lines('- [ ] ')),
+            ('Разделитель', lambda: self.insert_block('---\n')),
+        )
+        for label, action in insert_items:
+            insert_menu.addAction(label, action)
+        menu_button.setMenu(insert_menu)
+        tools.addWidget(menu_button)
+        tools.addStretch()
+        self.layout.addLayout(tools)
+
+        self.pages = QStackedWidget()
+        self.source = QPlainTextEdit(note['content'])
+        self.source.setUndoRedoEnabled(True)
+        self.source.setTabStopDistance(QFontMetrics(self.source.font()).horizontalAdvance(' ') * 4)
+        self.reading = QTextBrowser(openExternalLinks=False, openLinks=False)
+        self.reading.setReadOnly(True)
+        self.reading.document().setDefaultFont(QFont('Noto Sans', 11))
+        self.reading.anchorClicked.connect(self.open_link)
+        self.pages.addWidget(self.source)
+        self.pages.addWidget(self.reading)
+        self.layout.addWidget(self.pages, 1)
+        self.completion = QComboBox()
+        self.completion.setEditable(False)
+        self.completion.hide()
+        self.layout.addWidget(self.completion)
+
+        footer = QHBoxLayout()
+        footer.addWidget(button('← К островам', self.close_note))
+        footer.addWidget(button('Сохранить', self.save))
+        footer.addStretch()
+        self.structure = QComboBox()
+        self.structure.setAccessibleName('Строение на каталоге')
+        for key, label in STRUCTURE_LABELS.items():
+            self.structure.addItem(label, key)
+        self.structure.currentIndexChanged.connect(self.on_structure_changed)
+        footer.addWidget(QLabel('Строение:'))
+        footer.addWidget(self.structure)
+        self.sand = QComboBox()
+        self.sand.setAccessibleName('Цвет песка архипелага')
+        for index, color in enumerate(PASTELS, 1):
+            self.sand.addItem(color_icon(color), f'Песок {index}', color)
+        self.sand.activated.connect(self.pick_palette_sand)
+        footer.addWidget(self.sand)
+        footer.addWidget(button('Цвет песка…', self.custom_sand))
+        footer.addWidget(button('Удалить остров', self.remove))
+        self.layout.addLayout(footer)
+
+        self.fill_folders(note.get('folder', ''))
+        self.refresh_parents(self.saved_parent)
+        self.catalog.toggled.connect(self.on_catalog_toggled)
+        self.folder.currentIndexChanged.connect(self.on_folder_changed)
+        self.ready = True
+        self.sync_sand()
+        self.sync_structure(note)
+        QShortcut(QKeySequence('Ctrl+S'), self, activated=self.save)
+        QShortcut(QKeySequence('Ctrl+Z'), self.source, activated=self.source.undo)
+        QShortcut(QKeySequence('Ctrl+Shift+Z'), self.source, activated=self.source.redo)
+        QShortcut(QKeySequence('Ctrl+Y'), self.source, activated=self.source.redo)
+        QShortcut(QKeySequence('Ctrl+B'), self, activated=lambda: self.wrap('**', '**'))
+        QShortcut(QKeySequence('Ctrl+I'), self, activated=lambda: self.wrap('*', '*'))
+        QShortcut(QKeySequence('Ctrl+K'), self, activated=lambda: self.wrap('[текст](', ')'))
+        QShortcut(QKeySequence('Ctrl+F'), self, activated=self.find_in_note)
+        QShortcut(QKeySequence('Ctrl+Shift+I'), self, activated=self.insert_image)
+        self.source.textChanged.connect(self.refresh_markdown_completion)
+        QShortcut(QKeySequence('Escape'), self, activated=self.close_note)
+
+    # ---------------- archipelago / catalog helpers ----------------
+    def current_folder(self):
+        label = self.folder.currentText()
+        return '' if label in ('', self.ROOT_FOLDER) else label
+
+    def fill_folders(self, selected=''):
+        self.folder.blockSignals(True)
+        self.folder.clear()
+        self.folder.addItem(self.ROOT_FOLDER, '')
+        for folder in self.host.store.folders():
+            self.folder.addItem(folder, folder)
+        index = self.folder.findData(selected or '')
+        self.folder.setCurrentIndex(max(0, index))
+        self.folder.blockSignals(False)
+
+    def on_folder_changed(self, _index=0):
+        if self.ready:
+            self.refresh_parents()
+            self.sync_sand()
+            self.sync_structure()
+
+    def refresh_parents(self, preferred=None):
+        if preferred is None:
+            preferred = self.parent.currentData() or self.saved_parent
+        folder = self.current_folder()
+        self.parent.blockSignals(True)
+        self.parent.clear()
+        self.parent.addItem(self.NO_PARENT, '')
+        for note in self.host.store.islands:
+            if (note['id'] != self.iid and note.get('kind') == 'catalog'
+                    and (note.get('folder') or '') == folder):
+                title = (note.get('title') or 'Без названия').strip().splitlines()[0][:40]
+                self.parent.addItem(title, note['id'])
+        index = self.parent.findData(preferred or '')
+        self.parent.setCurrentIndex(max(0, index))
+        self.parent.blockSignals(False)
+
+    def sync_sand(self):
+        index = self.sand.findData(self.host.store.folder_color(self.current_folder()))
+        if index >= 0:
+            self.sand.blockSignals(True)
+            self.sand.setCurrentIndex(index)
+            self.sand.blockSignals(False)
+
+    def sync_structure(self, note=None):
+        folder = self.current_folder()
+        structure = self.host.store.folder_structure(folder)
+        if note and note.get('kind') == 'catalog':
+            structure = note.get('structure', structure)
+        index = self.structure.findData(structure or 'none')
+        self.structure.blockSignals(True)
+        self.structure.setCurrentIndex(max(0, index))
+        self.structure.blockSignals(False)
+        self.structure.setEnabled(self.catalog.isChecked())
+
+    def on_catalog_toggled(self, _checked):
+        self.structure.setEnabled(self.catalog.isChecked())
+        self.refresh_parents()
+
+    def on_structure_changed(self, _index=0):
+        if not self.ready or not self.catalog.isChecked():
+            return
+        structure = self.structure.currentData() or 'none'
+        try:
+            self.host.store.set_folder_structure(self.current_folder(), structure)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, 'Строение не сохранено', str(exc))
+            return
+        self.host.lagoon.geometry_dirty = True
+        self.host.lagoon.update()
+
+    def add_folder(self):
+        name, ok = QInputDialog.getText(self, 'Новый архипелаг',
+                                        'Название директории для заметок:')
+        if not ok or not name.strip():
+            return
+        try:
+            folder = self.host.store.create_folder(name)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, 'Архипелаг не создан', str(exc))
+            return
+        self.fill_folders(folder)
+        self.refresh_parents()
+        self.sync_sand()
+        self.sync_structure()
+        self.host.refresh_folder_filter()
+        self.host.lagoon.geometry_dirty = True
+        self.host.lagoon.frame_pending = True
+        self.host.status.setText(f'Архипелаг «{folder}» создан — каталог уже в центре')
+
+    def pick_palette_sand(self, index):
+        color = self.sand.itemData(index)
+        if color:
+            self.apply_sand(color)
+
+    def custom_sand(self):
+        color = QColorDialog.getColor(QColor(self.host.store.folder_color(self.current_folder())),
+                                      self, 'Цвет песка архипелага')
+        if color.isValid():
+            self.apply_sand(color.name())
+
+    def apply_sand(self, color):
+        folder = self.current_folder()
+        try:
+            self.host.store.set_folder_color(folder, color)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, 'Цвет не сохранён', str(exc))
+            return
+        self.sync_sand()
+        self.host.lagoon.geometry_dirty = True
+        self.host.lagoon.update()
+        self.host.status.setText(f'Цвет песка «{folder or self.ROOT_FOLDER}» обновлён')
+
+    # ---------------- editing ----------------
+    def insert_block(self, text):
+        cursor = self.source.textCursor()
+        cursor.beginEditBlock()
+        if cursor.hasSelection():
+            cursor.removeSelectedText()
+        prefix = '' if cursor.atBlockStart() else '\n\n'
+        cursor.insertText(prefix + text)
+        cursor.endEditBlock()
+        self.source.setTextCursor(cursor)
+        self.source.setFocus()
+
+    def prefix_lines(self, prefix):
+        cursor = self.source.textCursor()
+        start = cursor.selectionStart()
+        end = cursor.selectionEnd()
+        cursor.setPosition(end)
+        cursor.movePosition(cursor.MoveOperation.StartOfLine)
+        end = cursor.position()
+        cursor.setPosition(start)
+        cursor.movePosition(cursor.MoveOperation.StartOfLine)
+        start = cursor.position()
+        lines = self.source.toPlainText()[start:end].splitlines() or ['']
+        cursor.beginEditBlock()
+        cursor.setPosition(start)
+        cursor.insertText('\n'.join(prefix + line for line in lines))
+        cursor.endEditBlock()
+        self.source.setTextCursor(cursor)
+        self.source.setFocus()
+
+    def insert_table(self):
+        self.insert_block('| Столбец 1 | Столбец 2 |\n| --- | --- |\n| Значение | Значение |\n')
+
+    def insert_code_block(self):
+        self.insert_block('```\nкод\n```\n')
+
+    def insert_image(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Вставить изображение', '',
+            'Изображения (*.png *.jpg *.jpeg *.gif *.bmp *.webp);;Все файлы (*)')
+        if not path:
+            return
+        source_path = Path(path).expanduser().resolve()
+        try:
+            payload = source_path.read_bytes()
+            if len(payload) > 25 * 1024 * 1024:
+                raise ValueError('Изображение больше 25 МБ.')
+            image = QImage.fromData(payload)
+            if image.isNull() or image.width() * image.height() > 40_000_000:
+                raise ValueError('Файл не является допустимым изображением или слишком велик.')
+            suffix = source_path.suffix.lower()
+            if suffix not in {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'}:
+                raise ValueError('Формат изображения не поддерживается.')
+            store_root = self.host.store.dir.resolve()
+            note_path = (self.host.store._paths.get(self.iid)
+                         or self.host.store._path(self.iid, self.current_folder())).resolve()
+            asset_root = store_root / 'attachments' / self.iid
+            asset_root.mkdir(parents=True, exist_ok=True)
+            destination = asset_root / f'{blake2s(payload, digest_size=10).hexdigest()}{suffix}'
+            if not destination.exists():
+                destination.write_bytes(payload)
+            relative = Path(os.path.relpath(destination, note_path.parent)).as_posix()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, 'Не удалось вставить изображение', str(exc))
+            return
+        self.insert_block(f'![{source_path.stem}]({quote(relative)})')
+
+    def find_in_note(self):
+        query, ok = QInputDialog.getText(self, 'Найти в заметке', 'Текст:')
+        if not ok or not query:
+            return
+        found = self.source.find(query)
+        if not found:
+            cursor = self.source.textCursor()
+            cursor.movePosition(cursor.MoveOperation.Start)
+            self.source.setTextCursor(cursor)
+            found = self.source.find(query)
+        if not found:
+            self.host.status.setText('Совпадений нет')
+
+    def open_link(self, url):
+        scheme = url.scheme().lower()
+        if scheme not in {'http', 'https', 'mailto'}:
+            self.host.status.setText('Открываются только http, https и mailto-ссылки')
+            return
+        QDesktopServices.openUrl(url)
+
+    def refresh_markdown_completion(self):
+        return
+
+    def refresh_context_actions(self):
+        return
+
+    def wrap(self, before, after):
+        self.pages.setCurrentWidget(self.source)
+        self.toggle.setText('Просмотр')
+        cursor = self.source.textCursor()
+        if cursor.hasSelection():
+            start = cursor.selectionStart()
+            text = cursor.selectedText().replace('\u2029', '\n')
+            result = '\n'.join(line[:len(line)-len(line.lstrip())] + before + line.strip() + after
+                               + line[len(line.rstrip()):] if line.strip() else line
+                               for line in text.split('\n'))
+            cursor.insertText(result)
+            end = cursor.position()
+            cursor.setPosition(start)
+            cursor.setPosition(end, cursor.MoveMode.KeepAnchor)
+            self.source.setTextCursor(cursor)
+        else:
+            self.host.status.setText('Выделите текст для форматирования')
+        self.source.setFocus()
+
+    def font_choice(self, box, i):
+        if i:
+            self.wrap(f'<span style="font-family:{FONTS[box.itemText(i)]}">','</span>')
+            box.setCurrentIndex(0)
+
+    def pick_color(self):
+        color = QColorDialog.getColor(QColor('#176963'), self, 'Цвет текста')
+        if color.isValid():
+            self.wrap(f'<span style="color:{color.name()}">','</span>')
+
+    @staticmethod
+    def inline_html(text):
+        parts = []
+        for text_piece, tags in inline(text):
+            fragment = escape(text_piece)
+            for tag in reversed(tags):
+                if tag in ('bold', 'italic', 'code'):
+                    element = {'bold': 'b', 'italic': 'i', 'code': 'code'}[tag]
+                    fragment = f'<{element}>{fragment}</{element}>'
+                else:
+                    fragment = f'<span style="{escape(tag, quote=True)}">{fragment}</span>'
+            parts.append(fragment)
+        return ''.join(parts)
+
+    def preview(self):
+        if self.pages.currentWidget() is self.reading:
+            self.pages.setCurrentWidget(self.source)
+            self.toggle.setText('Просмотр')
+            return
+        try:
+            content = self.source.toPlainText()
+            rendered = render_markdown(content)
+            base = (self.host.store._paths.get(self.iid)
+                    or self.host.store._path(self.iid, self.current_folder())).parent
+            rendered = rendered.replace('src="', f'src="{base.as_uri()}/')
+            rendered = rendered.replace('href="', f'href="{base.as_uri()}/')
+            self.reading.setHtml(rendered)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Ошибка предпросмотра Markdown', str(exc))
+            return
+        self.pages.setCurrentWidget(self.reading)
+        self.toggle.setText('Редактировать')
+
+    def save(self):
+        try:
+            self.host.store.update(
+                self.iid,
+                title=self.title.text().strip(),
+                content=self.source.toPlainText(),
+                folder=self.current_folder(),
+                kind='catalog' if self.catalog.isChecked() else 'note',
+                parent=self.parent.currentData() or '',
+                structure=self.structure.currentData() or 'none')
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self,'Заметка не сохранена',str(exc))
+            return False
+        self.saved_parent = self.parent.currentData() or ''
+        self.host.refresh_folder_filter()
+        self.host.lagoon.geometry_dirty = True
+        self.host.lagoon.frame_pending = True
+        self.host.status.setText('Заметка сохранена')
+        self.host.filter(self.host.search.text())
+        return True
+
+    def close_note(self):
+        if self.save():
+            self.host.show_map()
+
+    def remove(self):
+        if QMessageBox.question(self,'Удалить остров?','Заметка будет удалена с диска.') != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.host.store.remove(self.iid)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self,'Остров не удалён',str(exc))
+            return
+        self.host.lagoon.geometry_dirty = True
+        self.host.selected = None
+        self.host.refresh_folder_filter()
+        self.host.show_map()
+
+
+class Window(QMainWindow):
+    def __init__(self, store):
+        super().__init__()
+        self.store = store
+        self.selected = None
+        self.editor = None
+        self.setWindowTitle('Ocean Notes')
+        self.resize(1240, 740)
+        self.setMinimumSize(710, 480)
+        root = QWidget(objectName='shell')
+        self.setCentralWidget(root)
+        columns = QHBoxLayout(root)
+        columns.setContentsMargins(0,0,0,0)
+        columns.setSpacing(0)
+        side = QFrame(objectName='sidebar')
+        side.setFixedWidth(211)
+        rail = QVBoxLayout(side)
+        rail.setContentsMargins(17,22,17,17)
+        rail.setSpacing(11)
+        name = QLabel('Ocean Notes')
+        name.setFont(QFont('Noto Sans', 17, QFont.Weight.DemiBold))
+        rail.addWidget(name)
+        rail.addSpacing(17)
+        self.home = button('◈   Все острова', self.all_islands, rail=True)
+        self.home.setCheckable(True)
+        self.home.setChecked(True)
+        rail.addWidget(self.home)
+        rail.addWidget(button('+    Новая заметка', self.create_note, rail=True))
+        rail.addWidget(button('▤    Новый архипелаг', self.create_folder, rail=True))
+        rail.addWidget(button('▦    Упорядочить', self.arrange_islands, rail=True))
+        self.motion = button('Ⅱ    Остановить волны', self.pause, rail=True)
+        rail.addWidget(self.motion)
+        rail.addWidget(button('?    Управление', self.help, rail=True))
+        rail.addStretch()
+        self.status = QLabel('')
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet('color:#50696a;')
+        rail.addWidget(self.status)
+        columns.addWidget(side)
+        right = QWidget()
+        content = QVBoxLayout(right)
+        content.setContentsMargins(0,0,0,0)
+        content.setSpacing(0)
+        tools = QFrame(objectName='toolbar')
+        row = QHBoxLayout(tools)
+        row.setContentsMargins(20,13,20,13)
+        self.search = QLineEdit(placeholderText='Поиск по островам…', clearButtonEnabled=True)
+        self.search.setMaximumWidth(320)
+        self.search.setAccessibleName('Поиск по островам')
+        self.search.textChanged.connect(self.filter)
+        row.addWidget(self.search,1)
+        self.folder_filter = QComboBox()
+        self.folder_filter.setMinimumWidth(165)
+        self.folder_filter.setAccessibleName('Фильтр по архипелагам')
+        self.folder_filter.currentIndexChanged.connect(self.filter_folder)
+        row.addWidget(self.folder_filter)
+        row.addStretch(1)
+        row.addWidget(button('+  Создать остров',self.create_note))
+        content.addWidget(tools)
+        self.stack = QStackedWidget()
+        self.lagoon = Lagoon(self)
+        self.stack.addWidget(self.lagoon)
+        content.addWidget(self.stack,1)
+        columns.addWidget(right,1)
+        QShortcut(QKeySequence('Ctrl+N'), self, activated=self.create_note)
+        QShortcut(QKeySequence('Ctrl+F'), self, activated=self.search.setFocus)
+        QShortcut(QKeySequence('F1'), self, activated=self.help)
+        self.search.returnPressed.connect(self.open_match)
+        self.refresh_folder_filter()
+        self.filter('')
+
+    def refresh_folder_filter(self):
+        current = self.folder_filter.currentData()
+        self.folder_filter.blockSignals(True)
+        self.folder_filter.clear()
+        self.folder_filter.addItem('◆  Все архипелаги', None)
+        for name in self.store.folders():
+            self.folder_filter.addItem(f'◆  {name}', name)
+        index = self.folder_filter.findData(current)
+        self.folder_filter.setCurrentIndex(max(0, index))
+        self.folder_filter.blockSignals(False)
+
+    def filter_folder(self, _index=0):
+        self.lagoon.folder_filter = self.folder_filter.currentData()
+        self.filter(self.search.text())
+
+    def filter(self, text):
+        self.lagoon.query = text.strip().casefold()
+        count = sum(self.lagoon.matching(n) for n in self.store.islands)
+        folders = len(self.store.folders())
+        if text.strip():
+            self.status.setText(f'Найдено: {count}')
+        else:
+            self.status.setText(f'Островов: {count}  ·  архипелагов: {folders}')
+        self.lagoon.update()
+
+    def open_match(self):
+        note = next((n for n in self.store.islands if self.lagoon.matching(n)), None)
+        if note is not None:
+            self.open_note(note['id'])
+
+    def all_islands(self):
+        if self.editor and not self.editor.save():
+            self.home.setChecked(False)
+            return
+        self.search.clear()
+        self.folder_filter.setCurrentIndex(0)
+        self.lagoon.folder_filter = None
+        self.show_map()
+        self.lagoon.frame()
+
+    def pause(self):
+        self.lagoon.paused = not self.lagoon.paused
+        self.motion.setText('▷    Включить волны' if self.lagoon.paused else 'Ⅱ    Остановить волны')
+
+    def help(self):
+        QMessageBox.information(
+            self, 'Управление',
+            'Клик по карточке открывает заметку.\n'
+            'Перетаскивание — перемещение камеры.\n'
+            'Правая кнопка — поворот. Колесо — масштаб.\n'
+            'Ctrl+N — новая заметка, Ctrl+F — поиск.\n\n'
+            'Каждая директория — архипелаг со своим цветом песка.\n'
+            'В редакторе можно включить «Запись-каталог» и выбрать\n'
+            'родительский каталог для подчинённой заметки.')
+
+    def create_folder(self):
+        name, ok = QInputDialog.getText(self, 'Новый архипелаг',
+                                        'Название директории для заметок:')
+        if not ok or not name.strip():
+            return
+        try:
+            folder = self.store.create_folder(name)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, 'Архипелаг не создан', str(exc))
+            return
+        self.refresh_folder_filter()
+        index = self.folder_filter.findData(folder)
+        if index >= 0:
+            self.folder_filter.setCurrentIndex(index)
+        self.lagoon.geometry_dirty = True
+        self.lagoon.frame_pending = True
+        self.status.setText(f'Архипелаг «{folder}» создан. Его каталог уже стоит в центре.')
+        catalog = self.store.folder_catalog(folder)
+        if catalog:
+            self.open_note(catalog['id'])
+
+    def arrange_islands(self):
+        try:
+            moved = archipelago_layout.arrange(self.store)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, 'Не удалось упорядочить острова', str(exc))
+            return
+        self.lagoon.geometry_dirty = True
+        self.lagoon.frame_pending = True
+        self.status.setText(f'Архипелаги собраны: перемещено островов — {moved}.')
+        self.lagoon.frame()
+
+    def create_note(self):
+        if self.editor and not self.editor.save():
+            return
+        folder = self.folder_filter.currentData() or ''
+        x, z = archipelago_layout.free_spot(self.store, folder)
+        try:
+            note = self.store.add(title='Новый остров', x=float(x), z=float(z),
+                                  folder=folder)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self,'Остров не создан',str(exc))
+            return
+        self.search.clear()
+        self.lagoon.geometry_dirty = True
+        self.lagoon.frame_pending = True
+        self.open_note(note['id'], save_previous=False)
+
+    def open_note(self, iid, save_previous=True):
+        if self.editor and save_previous and not self.editor.save():
+            return
+        note = self.store.get(iid)
+        if note is None:
+            return
+        self.show_map()
+        self.selected = iid
+        self.editor = NotePane(self,note)
+        self.stack.addWidget(self.editor)
+        self.stack.setCurrentWidget(self.editor)
+        self.home.setChecked(False)
+        self.editor.title.setFocus()
+
+    def show_map(self):
+        self.stack.setCurrentWidget(self.lagoon)
+        if self.editor:
+            self.stack.removeWidget(self.editor)
+            self.editor.deleteLater()
+            self.editor = None
+        self.home.setChecked(True)
+        self.refresh_folder_filter()
+        self.filter(self.search.text())
+
+    def graphics_failed(self):
+        QApplication.exit(75)
+
+    def closeEvent(self, event):
+        if self.editor and not self.editor.save():
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+
+def seed(store):
+    work = store.create_folder('Работа', structure='tower')
+    home = store.create_folder('Дом', structure='izba')
+    catalog = store.folder_catalog(work)
+    if catalog:
+        store.update(catalog['id'], title='Рабочий каталог',
+                     content='Главная запись архипелага «Работа».')
+    store.add(title='Идеи для проекта',
+              content='Эскизы, палитра и первые наброски',
+              folder=work, parent=catalog['id'] if catalog else '', x=8, z=0)
+    store.add(title='Задачи на неделю',
+              content='- Созвон\n- Ревью\n- Дизайн',
+              folder=work, parent=catalog['id'] if catalog else '', x=0, z=8)
+    home_catalog = store.folder_catalog(home)
+    if home_catalog:
+        store.update(home_catalog['id'], title='Домашний каталог',
+                     content='Молоко, фрукты, кофе')
+    store.add(title='Путешествие',
+              content='Маршрут, билеты и отель у пляжа',
+              folder=home, parent=home_catalog['id'] if home_catalog else '', x=8, z=0)
+    store.add(title='Добро пожаловать',
+              content='Это океан ваших заметок.\n\nКаждая директория — архипелаг '
+                      'со своим цветом песка. Клик по карточке открывает заметку.',
+              x=-18, z=-12)
+    archipelago_layout.arrange(store)
+
+
+def main():
+    fmt = QSurfaceFormat()
+    fmt.setVersion(3,3)
+    fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+    fmt.setDepthBufferSize(24)
+    fmt.setSamples(4)
+    QSurfaceFormat.setDefaultFormat(fmt)
+    app = QApplication(sys.argv)
+    app.setFont(QFont('Noto Sans',10))
+    app.setStyleSheet(STYLE)
+    try:
+        store = Store()
+        if store.first_run:
+            seed(store)
+    except OSError as exc:
+        print(exc,file=sys.stderr)
+        return 1
+    window = Window(store)
+    window.show()
+    QTimer.singleShot(1200, lambda: window.graphics_failed() if not window.lagoon.isValid() else None)
+    code = app.exec()
+    if code == 75:
+        print(window.lagoon.failed or 'Unable to create an embedded OpenGL context.',file=sys.stderr)
+    return code
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
