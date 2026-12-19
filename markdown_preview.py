@@ -1,6 +1,7 @@
 """CommonMark/GFM preview and portable local images, shared by both editors."""
 from functools import lru_cache
 from hashlib import blake2s
+from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 import re
@@ -27,13 +28,13 @@ def _styled_span(state, silent):
     return True
 
 
-@lru_cache(maxsize=1)
-def _parser():
+@lru_cache(maxsize=2)
+def _parser(html=False):
     from markdown_it import MarkdownIt
     from mdit_py_plugins.footnote import footnote_plugin
     from mdit_py_plugins.tasklists import tasklists_plugin
 
-    parser = MarkdownIt('gfm-like', {'html': False}).use(tasklists_plugin).use(footnote_plugin)
+    parser = MarkdownIt('gfm-like', {'html': html}).use(tasklists_plugin).use(footnote_plugin)
     parser.inline.ruler.before('html_inline', 'ocean_styled_span', _styled_span)
     return parser
 
@@ -47,6 +48,69 @@ def render_markdown(source, *, plain_checkboxes=False):
                           lambda match: '☑' if 'checked="checked"' in match.group() else '☐',
                           rendered)
     return rendered
+
+
+# Match the relative forms written by the old editor and CommonMark references.
+_LEGACY_ASSET_PREFIX = re.compile(
+    r'''(\]\(<?|src=["']|^ {0,3}\[[^\]\n]+\]:\s*<?)assets/''', re.M
+)
+
+
+def rebase_legacy_assets(source, iid):
+    """Rewrite live Markdown destinations, not identical text in examples."""
+    if not _LEGACY_ASSET_PREFIX.search(source):
+        return source
+
+    # Markdown tokens don't expose destination offsets. Temporarily mark each
+    # candidate; the parser tells us which marks are actually destinations.
+    prefix = 'ocean-migration-marker-'
+    while prefix in source:
+        prefix += 'x'
+    number = 0
+
+    def mark(match):
+        nonlocal number
+        number += 1
+        return f'{match[1]}{prefix}{number}/'
+
+    env = {}
+    # Parse HTML for migration only so genuine hand-authored image tags
+    # retain their paths in external Markdown readers. Nothing is rendered.
+    tokens = _parser(html=True).parse(_LEGACY_ASSET_PREFIX.sub(mark, source), env)
+    used = set()
+    marker = re.compile(r'^' + re.escape(prefix) + r'([0-9]+)/')
+
+    def remember(url):
+        if url and (match := marker.match(url)):
+            used.add(int(match[1]))
+
+    class LocalSources(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            remember(dict(attrs).get('src'))
+
+    for reference in env.get('references', {}).values():
+        remember(reference.get('href'))
+    pending = list(tokens)
+    while pending:
+        token = pending.pop()
+        if token.type == 'image':
+            remember(token.attrGet('src'))
+        elif token.type == 'link_open':
+            remember(token.attrGet('href'))
+        elif token.type in {'html_block', 'html_inline'}:
+            parser = LocalSources()
+            parser.feed(token.content)
+            parser.close()
+        pending.extend(token.children or ())
+
+    number = 0
+
+    def replace(match):
+        nonlocal number
+        number += 1
+        return f'{match[1]}.assets/{iid}/' if number in used else match[0]
+
+    return _LEGACY_ASSET_PREFIX.sub(replace, source)
 
 
 def resolve_image(note_dir, url, *, legacy_root=None):

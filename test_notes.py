@@ -127,8 +127,13 @@ class NotesTests(unittest.TestCase):
             assets = old_dir / 'assets'
             assets.mkdir(parents=True)
             (assets / 'image.png').write_bytes(b'image payload')
+            literal = '![Фото](assets/image.png)'
+            examples = f'\n\n```markdown\n{literal}\n```\n\nИнлайн: `{literal}`\n'
+            definitions = '\n[photo]: assets/image.png\n\n![Reference][photo]'
+            html = '\n\n<img src="assets/image.png">\n'
+            body = literal + examples + definitions + html
             (old_dir / 'abc.md').write_text(encode(dict(
-                id='abc', title='Фото', content='![Фото](assets/image.png)',
+                id='abc', title='Фото', content=body,
                 folder='Работа', kind='catalog', structure='lenin',
                 color='#f4dcc9', x=0, z=0, created=1, modified=2)), encoding='utf-8')
             docs = Store(directory)
@@ -136,10 +141,12 @@ class NotesTests(unittest.TestCase):
             self.assertTrue((old_dir.parent / 'abc.md').is_file())
             self.assertFalse(old_dir.exists())
             self.assertEqual(docs.get('abc')['structure'], 'lenin')
-            self.assertEqual(docs.get('abc')['content'], '![Фото](.assets/abc/image.png)')
+            expected = ('![Фото](.assets/abc/image.png)' + examples
+                        + (definitions + html).replace('assets/', '.assets/abc/'))
+            self.assertEqual(docs.get('abc')['content'], expected)
             self.assertEqual((docs.attachment_directory('abc') / 'image.png').read_bytes(),
                              b'image payload')
-            self.assertEqual(Store(directory).get('abc')['id'], 'abc')
+            self.assertEqual(Store(directory).get('abc')['content'], expected)
 
     def test_flattening_keeps_unrelated_files_but_does_not_list_them_as_folders(self):
         with tempfile.TemporaryDirectory() as directory:

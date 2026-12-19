@@ -403,9 +403,9 @@ class Store:
                 old_assets = source.parent / 'assets'
                 new_assets = self._assets_at(destination.parent, iid)
                 self._copy_assets(old_assets, new_assets)
-                # Rebase URLs to the shared hidden attachments directory.
-                content = re.sub(r'(\]\(<?|src=["\']|^ {0,3}\[[^\]\n]+\]:\s*<?)assets/',
-                                 lambda m: m[1] + f'.assets/{iid}/', note['content'], flags=re.M)
+                # Rebase actual Markdown links without editing code examples.
+                from markdown_preview import rebase_legacy_assets
+                content = rebase_legacy_assets(note['content'], iid)
                 if content != note['content']:
                     atomic_write(source, encode({**note, 'content': content}))
                     note['content'] = content
