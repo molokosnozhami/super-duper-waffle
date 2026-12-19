@@ -83,7 +83,7 @@ class Model:
         a,b=np.asarray(start),np.asarray(end)
         self.ellipsoid((a+b)/2, (width,np.linalg.norm(b-a)/2+width*.50,depth),color,b-a,6,12)
 
-    def loft(self, sections, color, sides=18, *, orient=False):
+    def loft(self, sections, color, sides=18, *, orient=False, exponent=None, sculpt=None):
         """Continuous rounded surface through tailored cross-sections.
 
         Longitudinal normals follow the changing profile, so the transitions
@@ -99,8 +99,14 @@ class Model:
                 u = np.cross(axis, (0,0,1))
                 u /= np.linalg.norm(u)
                 w = np.cross(u, axis)
-            grid.append([center+rx*cos(i*tau/sides)*u+rz*sin(i*tau/sides)*w
-                         for i in range(sides)])
+            def at(angle):
+                a, b = cos(angle), sin(angle)
+                if exponent is not None:
+                    power = exponent(center[1])
+                    a, b = np.copysign(abs(a)**power,a), np.copysign(abs(b)**power,b)
+                point = center+rx*a*u+rz*b*w
+                return sculpt(point, angle) if sculpt is not None else point
+            grid.append([at(i*tau/sides) for i in range(sides)])
         normals = []
         for j, row in enumerate(grid):
             ring = []
@@ -143,6 +149,7 @@ STUCCO=(.84,.76,.61)
 IVORY=(.93,.89,.76)
 TILE=(.40,.19,.16)
 GLASS=(.21,.36,.42)
+SCULPTURE_SWATCHES=((.48,.49,.41),(.53,.54,.45),(.43,.44,.37),(.36,.37,.31))
 # Reserved warm glazing: renderer treats this swatch as night-emissive.
 LIT_GLASS=(0.98, 0.72, 0.36)
 OAK=(.44,.28,.16)
@@ -268,10 +275,7 @@ def _skyscraper(m, extra):
 
 
 def _monument(m, extra):
-    """Original full-length Lenin monument, carved-look granite and parvis."""
-    granite=(.63,.65,.62)
-    shadow=(.49,.52,.49)
-    highlight=(.70,.72,.68)
+    """Original full-length bronzed Lenin monument on a granite plinth."""
     pedestal=(.48,.46,.43)
     pale=(.64,.63,.57)
 
@@ -301,84 +305,195 @@ def _monument(m, extra):
             m.limb((x+.028*u,.249+.031*v,.104),
                    (x+.028*q,.249+.031*w,.104),.0025,.0018,(.76,.75,.66))
 
-    # The trouser leg and shoe are one connected sculpture. The first
-    # ring on each side is horizontal and flush with the top of the plinth.
-    for sign, shift_z in ((-1,.019),(1,-.027)):
-        x=sign*.054
+    # Approach the reference pose as a civic bronze: straight addressing
+    # arm, head turned along it, the other hand closing over the pocket.
+    # Slightly warm highlights over deep olive-grey keep the sculptural
+    # volumes legible without separate, plastic-looking skin and clothes.
+    bronze,edge,relief,recess=SCULPTURE_SWATCHES
+    figure_start=len(m.v)
+    for sign, shift_z in ((-1,.035),(1,-.034)):
+        x=sign*.052
         m.loft([
-            (x,.440,shift_z+.018,.031,.058),
-            (x,.450,shift_z+.020,.035,.063),
-            (x,.466,shift_z+.019,.033,.059),
-            (x,.480,shift_z+.003,.029,.041),
-            (x,.505,shift_z-.008,.030,.031),
-            (x+sign*.004,.552,shift_z-.009,.031,.033),
-            (x+sign*.006,.603,shift_z-.008,.033,.037),
-            (x+sign*.007,.655,shift_z-.003,.035,.037),
-            (x+sign*.004,.707,shift_z-.009,.041,.045),
-            (x,.760,shift_z-.014,.045,.045),
-            (x-sign*.009,.822,shift_z-.012,.048,.047),
-        ],granite,24)
+            (x,.440,shift_z+.021,.032,.069),
+            (x,.446,shift_z+.023,.035,.071),
+            (x,.452,shift_z+.024,.035,.070),
+            (x,.460,shift_z+.027,.034,.063),
+            (x,.474,shift_z+.004,.028,.041),
+            (x,.492,shift_z-.005,.022,.026),
+            (x+sign*.004,.535,shift_z-.007,.024,.027),
+            (x+sign*.007,.585,shift_z-.001,.029,.031),
+            (x+sign*.008,.626,shift_z+.004,.031,.034),
+            (x+sign*.006,.669,shift_z-.001,.034,.036),
+            (x+sign*.002,.716,shift_z-.007,.038,.040),
+            (x-sign*.001,.756,shift_z-.014,.045,.043),
+            (x-sign*.004,.803,shift_z-.017,.046,.048),
+        ],bronze,28,exponent=lambda y: min(1.,.51+max(0.,y-.452)/.064))
+        m.limb((x,.531,shift_z+.019),(x+sign*.005,.588,shift_z+.029),
+               .0028,.0032,edge)
 
-    # Straight coat skirts and broad tailoring, with hem and shoulders
-    # joined by one torso surface. Small relief detail stays close to it.
+    # Central waistcoat; the heavy overcoat remains genuinely open. Its
+    # hem and trailing cloth are generated as a shell, not a series of
+    # oval primitives stuck to a torso.
     m.loft([
-        (0,.731,-.027,.091,.053),
-        (0,.744,-.027,.101,.060),
-        (0,.788,-.030,.098,.064),
-        (0,.842,-.029,.089,.066),
-        (0,.893,-.031,.102,.069),
-        (0,.934,-.033,.114,.068),
-        (.002,.957,-.033,.103,.057),
-        (.006,.978,-.031,.044,.040),
-    ],granite,26)
-    m.face([(-.027,.963,.029),(.009,.902,.039),(.036,.963,.029)],highlight)
-    m.face([(-.055,.955,.027),(-.041,.913,.040),(-.006,.880,.044)],shadow)
-    m.face([(.064,.954,.026),(.012,.878,.044),(.049,.914,.041)],shadow)
-    m.limb((.005,.951,.043),(.008,.912,.046),.004,.003,shadow)
+        (0,.731,-.021,.067,.042),
+        (-.003,.773,-.022,.076,.052),
+        (-.002,.826,-.025,.074,.057),
+        (.002,.880,-.028,.087,.063),
+        (.006,.920,-.030,.102,.062),
+        (.006,.939,-.030,.101,.060),
+        (.008,.958,-.030,.075,.046),
+        (.009,.980,-.029,.032,.030),
+    ],bronze,26)
+
+    cloth = [
+        (.600,-.009,-.058,.119,.060,45),
+        (.620,-.007,-.058,.125,.065,43),
+        (.665,-.005,-.052,.118,.069,40),
+        (.712,-.003,-.041,.103,.071,35),
+        (.765,-.002,-.033,.096,.071,29),
+        (.821,-.004,-.028,.095,.073,24),
+        (.879,0,-.030,.103,.075,22),
+        (.922,.005,-.030,.112,.073,28),
+        (.939,.006,-.031,.112,.070,33),
+        (.956,.008,-.031,.099,.062,42),
+        (.977,.009,-.029,.045,.045,61),
+    ]
+    rings = 34
+    rows = []
+    for y,cx,cz,rx,rz,opening in cloth:
+        row=[]
+        swell = max(0.,(.89-y))/.30
+        for i in range(rings+1):
+            t=np.radians(90+opening)+(tau-np.radians(2*opening))*i/rings
+            # Folds vary in amplitude down the drape, while remaining
+            # continuous through the upper shoulder and waist.
+            hip = np.exp(-((y-.753)/.088)**2)
+            ridge = .006*hip*cos(4*t+18*y) + .002*hip*cos(8*t-29*y)
+            fold=swell*(.004*cos(7*t+3*y)+.0027*cos(13*t-4*y))+ridge
+            hemi=.020*swell*sin(t-.42) + .008*swell*cos(3*t)
+            row.append((cx+(rx+fold)*cos(t),y+hemi,cz+(rz+fold)*sin(t)))
+        rows.append(row)
+    for j in range(len(rows)-1):
+        for i in range(rings):
+            a,b,c,d=rows[j][i],rows[j+1][i],rows[j+1][i+1],rows[j][i+1]
+            m.face([a,b,c,d],bronze)
+            m.face([d,c,b,a],relief)
+    for side in (0,-1):
+        for lower,upper in zip(rows,rows[1:]):
+            m.limb(lower[side],upper[side],.0036,.0032,edge)
+    # Broad rolled lapels, the shirt triangle, tie and three small buttons.
+    m.face([(-.028,.962,.026),(.008,.912,.041),(.039,.961,.026)],edge)
+    m.face([(-.062,.951,.021),(-.036,.883,.043),(.004,.846,.047)],relief)
+    m.face([(.067,.955,.022),(.006,.846,.047),(.044,.900,.049)],edge)
+    m.limb((.009,.953,.039),(.009,.896,.042),.005,.004,recess)
     for i in range(3):
-        m.ellipsoid((.013,.866-i*.032,.038),(.004,.004,.002),shadow,rings=6,sides=8)
+        m.ellipsoid((.010,.874-i*.032,.035),(.004,.004,.0025),relief,rings=6,sides=8)
+    m.limb((-.077,.786,.026),(-.037,.794,.044),.0035,.0035,edge)
 
-    # Tailored bent sleeve on the left; a swept shoulder-elbow-wrist
-    # profile gives the public-speaking arm one uninterrupted silhouette.
+    # Idle hand at the open coat pocket, with relaxed low elbow.
     m.loft([
-        (-.073,.942,-.032,.043,.039),(-.101,.920,-.027,.038,.037),
-        (-.129,.888,-.011,.033,.030),(-.136,.859,.009,.031,.029),
-        (-.122,.856,.023,.027,.026),(-.094,.865,.045,.023,.021),
-        (-.068,.875,.054,.019,.018),
-    ],granite,20,orient=True)
+        (-.054,.928,-.033,.026,.030),(-.085,.924,-.033,.038,.038),
+        (-.105,.897,-.028,.037,.036),
+        (-.118,.858,-.020,.035,.034),(-.125,.819,-.009,.035,.032),
+        (-.118,.794,.015,.031,.029),(-.097,.781,.032,.025,.023),
+        (-.074,.782,.040,.019,.018),
+    ],bronze,22,orient=True)
     m.loft([
-        (-.075,.874,.055,.018,.014),(-.060,.881,.067,.017,.013),
-        (-.045,.889,.069,.015,.011),(-.037,.891,.065,.008,.007),
-    ],highlight,16,orient=True)
-    m.loft([
-        (.076,.941,-.035,.042,.041),(.104,.930,-.029,.039,.037),
-        (.133,.924,-.012,.033,.031),(.162,.934,.007,.029,.026),
-        (.189,.949,.030,.025,.023),(.214,.967,.052,.022,.021),
-        (.232,.980,.070,.018,.016),
-    ],granite,20,orient=True)
-    m.loft([
-        (.229,.979,.068,.017,.015),(.244,.985,.083,.017,.014),
-        (.259,.993,.092,.015,.012),(.276,.997,.096,.011,.008),
-        (.284,.999,.097,.005,.005),
-    ],highlight,16,orient=True)
+        (-.076,.781,.039,.019,.016),(-.064,.780,.050,.018,.014),
+        (-.055,.775,.054,.014,.011),(-.048,.770,.052,.007,.007),
+    ],edge,16,orient=True)
 
-    # Single head/neck form, small modeled brow and forward nasal ridge.
+    # The outstretched arm barely bends, and the sleeve thickens at its
+    # shoulder then narrows through the elbow into a turned stone cuff.
     m.loft([
-        (.009,.956,-.030,.033,.034),(.010,.987,-.026,.028,.030),
-        (.012,1.008,-.017,.033,.036),(.012,1.025,-.018,.042,.044),
-        (.011,1.053,-.022,.045,.047),(.011,1.074,-.023,.047,.046),
-        (.011,1.098,-.025,.041,.040),(.011,1.119,-.026,.023,.024),
-        (.011,1.126,-.026,.006,.007),
-    ],granite,26)
+        (.046,.931,-.035,.027,.029),(.082,.933,-.034,.038,.035),
+        (.118,.939,-.032,.041,.036),
+        (.160,.948,-.024,.039,.035),(.198,.956,-.019,.034,.033),
+        (.230,.963,-.016,.031,.028),(.269,.972,-.009,.029,.026),
+        (.310,.981,-.003,.025,.023),(.346,.990,.003,.021,.020),
+        (.364,.994,.006,.019,.018),
+    ],bronze,24,orient=True)
+    m.loft([
+        (.352,.991,.004,.020,.019),(.362,.994,.006,.019,.018),
+        (.371,.997,.008,.016,.017),
+    ],relief,18,orient=True)
+    m.loft([
+        (.367,.996,.008,.016,.015),(.384,1.001,.012,.022,.011),
+        (.404,1.006,.016,.023,.009),(.419,1.006,.019,.018,.008),
+    ],edge,18,orient=True)
+    # Palm stands sideways, with straight grouped fingers and an
+    # articulated lower thumb rather than a clenched-hand oval.
+    for i,length in enumerate((.029,.037,.033,.025)):
+        y=1.023-i*.010
+        m.loft([
+            (.408,y,.017,.007,.007),(.425,y+.002,.020,.006,.006),
+            (.419+length,y+.002,.023,.0048,.0048),
+            (.422+length,y+.001,.023,.0025,.0029),
+        ],edge,10,orient=True)
+    m.limb((.388,.991,.020),(.411,.983,.026),.008,.007,edge)
+    m.limb((.407,.984,.025),(.425,.987,.027),.005,.005,edge)
+
+    # The face is modeled in its own coordinate frame; rotating both
+    # positions and normals turns the whole sculpted portrait as a unit.
+    begin = len(m.v)
+
+    def portrait_surface(point, angle):
+        x,y,z = point
+        x -= .011
+        # Carved features in the continuous front surface: the orbital
+        # sockets recede under the brow, cheekbones give way at the
+        # nasolabial folds, and the nose tapers into the bridge.
+        facing = max(0., sin(angle))**4
+        def detail(cx,cy,dx,dy):
+            return np.exp(-(((x-cx)/dx)**2+((y-cy)/dy)**2))
+        front = 0.
+        for side in (-1,1):
+            front -= .0080*detail(side*.021,1.051,.012,.007)
+            front += .0064*detail(side*.021,1.060,.014,.006)
+            front += .0082*detail(side*.027,1.038,.016,.010)
+            front -= .0034*detail(side*(.017+max(0.,y-1.026)*.42),1.032,.0047,.015)
+            front += .0042*detail(side*.008,1.036,.005,.0046)
+        front += .017*detail(.001,1.044,.0105,.012)
+        front += .010*detail(.000,1.053,.008,.015)
+        front -= .0051*detail(.0,1.025,.016,.0024)
+        front += .0040*detail(.0,1.028,.017,.0021)
+        front += .0032*detail(.0,1.019,.013,.004)
+        front += .0033*detail(.0,1.009,.013,.006)
+        return point + np.array([0.,0.,front*facing])
+
+    head = [
+        (.009,.957,-.030,.032,.035),(.010,.984,-.026,.028,.031),
+        (.011,.999,-.017,.026,.034),(.011,1.016,-.020,.035,.043),
+        (.011,1.037,-.021,.044,.046),(.011,1.053,-.023,.040,.045),
+        (.011,1.068,-.025,.044,.043),(.011,1.084,-.027,.047,.044),
+        (.011,1.099,-.029,.041,.038),(.011,1.111,-.030,.026,.025),
+        (.011,1.119,-.031,.006,.008),
+    ]
+    dense=[]
+    for lo,hi in zip(head,head[1:]):
+        dense.extend(tuple((1-f)*a+f*b for a,b in zip(lo,hi)) for f in (0.,.20,.40,.60,.80))
+    m.loft([*dense,head[-1]],bronze,64,sculpt=portrait_surface)
     for side in (-1,1):
-        m.ellipsoid((.011+side*.043,1.051,-.017),(.008,.014,.009),granite)
-        m.limb((.011+side*.013,1.068,.019),(.011+side*.031,1.071,.012),
-               .0038,.0038,granite)
-    m.ellipsoid((.013,1.058,.026),(.008,.018,.011),granite,(.03,1,-.25))
-    m.ellipsoid((.014,1.048,.033),(.009,.006,.008),granite)
-    m.limb((.006,1.035,.029),(.023,1.035,.029),.0035,.0035,shadow)
-    m.ellipsoid((.015,1.019,.026),(.012,.016,.009),
-                (.57,.59,.56),(.07,1,.04))
+        m.ellipsoid((.011+side*.041,1.041,-.015),(.008,.015,.008),bronze)
+        m.ellipsoid((.011+side*.046,1.042,-.011),(.003,.007,.0038),relief)
+        # Recessed pigment line at temples stands in for short hair.
+        m.limb((.011+side*.043,1.058,-.017),(.011+side*.041,1.076,-.025),
+               .0025,.0029,relief)
+    m.ellipsoid((.011,1.013,.024),(.014,.013,.009),relief)
+    m.ellipsoid((.011,1.004,.022),(.008,.010,.008),relief)
+    pivot=np.array([.011,1.007,-.025])
+    t=np.radians(34)
+    turn=np.array([[cos(t),0,sin(t)],[0,1,0],[-sin(t),0,cos(t)]])
+    for i in range(begin,len(m.v)):
+        m.v[i]=pivot+turn@(m.v[i]-pivot)
+        m.n[i]=turn@m.n[i]
+    # Facades face +z, so put the extended right arm on the viewer's left.
+    # Reflect both the geometry and its normals, and keep triangles CCW.
+    mirror=np.array([-1.,1.,1.])
+    for i in range(figure_start,len(m.v),3):
+        for data in (m.v,m.n):
+            data[i:i+3]=[v*mirror for v in (data[i],data[i+2],data[i+1])]
+        m.c[i+1],m.c[i+2]=m.c[i+2],m.c[i+1]
     for side in (-1,1):
         # Short granite bollards along the margins.
         for z in (.19,-.17) if extra else (.19,):

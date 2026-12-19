@@ -14,10 +14,11 @@ try:
                              QImage, QKeySequence, QLinearGradient, QPainter, QPen,
                              QPixmap, QShortcut, QSurfaceFormat, QTextDocument)
     from PyQt6.QtOpenGLWidgets import QOpenGLWidget
-    from PyQt6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QFrame, QGraphicsDropShadowEffect,
+    from PyQt6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QFrame, QGridLayout,
                                  QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
                                  QFileDialog, QPlainTextEdit, QPushButton, QStackedWidget, QTextBrowser,
                                  QToolButton, QVBoxLayout, QWidget)
+    from aero_theme import GlassCombo, LagoonOrb, card_colors, palette, place_card, preview_css, stylesheet
     from renderer import OceanRenderer, look_at, pack_island_mesh, perspective
 except ImportError as exc:
     if __name__ != '__main__':
@@ -34,36 +35,37 @@ from markdown_preview import (fenced_code, markdown_link, prefix_lines, render_m
 import layout as archipelago_layout
 from storage import PASTELS, STRUCTURE_LABELS, Store
 
-INK = '#21363b'
 FOV = math.radians(55)
-STYLE = '''
-QMainWindow, QWidget#shell { background: #edf2ed; color: #21363b; }
-QWidget { color: #21363b; }
-QFrame#sidebar { background: #edf2ed; border-right: 1px solid #d8e3df; }
-QFrame#toolbar { background: #eaf2ef; border-bottom: 1px solid #d3e2df; }
-QPushButton, QComboBox { background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #fbfdf7,stop:1 #e5eeea);
- border: 1px solid #d5e1db; border-top-color: #ffffff; border-radius: 10px; padding: 8px 12px; }
-QPushButton:hover { background: #f9fcf6; }
-QPushButton:pressed, QPushButton:checked { background: #dce7e4; border-top-color: #c5d4cf; border-bottom-color: #f9fcf7; }
-QPushButton:focus, QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus { border: 1px solid #438b89; }
-QPushButton[rail="true"] { text-align: left; }
-QLineEdit { background: #dce7e4; border: 1px solid #d0ded9; border-top-color: #bdceca;
- border-bottom-color: #f7fcf5; border-radius: 9px; padding: 8px 12px; selection-background-color: #23767b; }
-QPlainTextEdit, QTextBrowser { background: #fbfcf5; border: 1px solid #ccdcd6; border-radius: 11px; padding: 12px; }
-'''
 
 
-def button(text, action, rail=False):
-    b = QPushButton(text)
-    b.setProperty('rail', rail)
-    b.setCursor(Qt.CursorShape.PointingHandCursor)
-    b.clicked.connect(action)
-    shadow = QGraphicsDropShadowEffect(b)
-    shadow.setBlurRadius(10)
-    shadow.setOffset(0, 3)
-    shadow.setColor(QColor(56, 89, 81, 44))
-    b.setGraphicsEffect(shadow)
-    return b
+def button(text, action, *, rail=False, role=None, tooltip=None):
+    control = QPushButton(text)
+    if rail:
+        control.setProperty('nav', True)
+    if role:
+        control.setProperty('role', role)
+    if tooltip:
+        control.setToolTip(tooltip)
+    control.setCursor(Qt.CursorShape.PointingHandCursor)
+    control.clicked.connect(action)
+    return control
+
+
+def label(text, role=None):
+    control = QLabel(text)
+    if role:
+        control.setProperty('role', role)
+    return control
+
+
+def field_in_row(field, extra):
+    host = QWidget()
+    row = QHBoxLayout(host)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(6)
+    row.addWidget(field, 1)
+    row.addWidget(extra)
+    return host
 
 
 def snippet(content):
@@ -309,6 +311,11 @@ class CardOverlay(QWidget):
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(QColor('#fff4cf'))
                     p.drawEllipse(QPointF((x1+x2)/2, (y1+y2)/2), 2.5, 2.5)
+            visible.sort(key=lambda n: (
+                n['id'] != lagoon.host.selected, n.get('kind') != 'catalog', n['id']))
+            allocated = []
+            drawn = []
+            viewport = QRectF(0., 0., w, h)
             for n in visible:
                 if n['id'] not in positions:
                     continue
@@ -329,30 +336,59 @@ class CardOverlay(QWidget):
                         line += ' '+remaining.pop(0)
                     lines.append(body_metrics.elidedText(line+('…' if remaining and len(lines)==1 else ''), Qt.TextElideMode.ElideRight, int(width-21)))
                 height = 30 + 15*len(lines)
-                box = QRectF(max(5,min(w-width-5,x-width/2)), max(5,min(h-height-5,y-height*.52)), width, height)
+                desired = QRectF(x-width/2, y-height*.52, width, height)
+                box = place_card(viewport, desired, allocated)
+                if box is None:
+                    # If the shoreline is too crowded, the lower-priority
+                    # notes remain reachable through search or a closer zoom.
+                    continue
+                allocated.append(box)
+                drawn.append((n, folder, title, lines, box, QPointF(x,y)))
+
+            # Small leaders differentiate displaced labels from real island
+            # tethers. Paint them first so overlapping lines cannot cross text.
+            for note, _folder, _title, _lines, box, anchor in drawn:
+                if box.adjusted(-10.,-10.,10.,10.).contains(anchor):
+                    continue
+                lead = QColor('#b9e8ef' if lagoon.night else '#ebffff')
+                lead.setAlpha(155)
+                p.setPen(QPen(lead, 1.15))
+                edge = QPointF(max(box.left(), min(anchor.x(), box.right())),
+                               max(box.top(), min(anchor.y(), box.bottom())))
+                p.drawLine(anchor, edge)
+
+            for n, folder, title, lines, box, _anchor in drawn:
+                width = box.width()
                 for expansion, alpha in ((7, 13), (4, 22), (1, 40)):
                     shadow = box.adjusted(-expansion, -expansion, expansion, expansion).translated(0, 4)
                     p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QColor(36,65,55,alpha))
+                    p.setBrush(QColor(9,43,65,alpha))
                     p.drawRoundedRect(shadow, 11, 11)
-                fill = QLinearGradient(box.topLeft(), box.bottomRight())
                 is_catalog = n.get('kind') == 'catalog'
-                fill.setColorAt(0, QColor('#e9f1e5' if is_catalog else '#fffbed'))
-                fill.setColorAt(1, QColor('#cddfd2' if is_catalog else '#f7eacd'))
+                upper, lower, border, ink, muted = card_colors(
+                    lagoon.night, is_catalog, n['id'] == lagoon.host.selected)
+                fill = QLinearGradient(box.topLeft(), box.bottomLeft())
+                fill.setColorAt(0, QColor(upper))
+                fill.setColorAt(.46, QColor(upper))
+                fill.setColorAt(.52, QColor(lower))
+                fill.setColorAt(1, QColor(lower))
                 p.setBrush(fill)
-                p.setPen(QPen(QColor('#218985' if n['id']==lagoon.host.selected else '#fff9e7'), 1.5))
-                p.drawRoundedRect(box, 9, 9)
-                # A small sand-coloured strip makes the archipelago obvious.
+                p.setPen(QPen(QColor(border), 1.35))
+                p.drawRoundedRect(box, 12, 12)
+                # Rim highlight and archipelago colour remain distinct.
+                p.setPen(QPen(QColor(255,255,255,76), .65))
+                p.drawLine(QPointF(box.x()+12,box.y()+2), QPointF(box.right()-13,box.y()+2))
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(lagoon.host.store.folder_color(folder)))
-                p.drawRoundedRect(QRectF(box.x()+2, box.y()+4, 4, box.height()-8), 2, 2)
-                p.setPen(QColor(INK))
+                p.drawRoundedRect(QRectF(box.x()+4, box.y()+8, 3, box.height()-16), 1.5, 1.5)
+                p.setPen(QColor(ink))
                 p.setFont(title_font)
                 elided = QFontMetrics(title_font).elidedText(title, Qt.TextElideMode.ElideRight, int(width-21))
-                p.drawText(QPointF(box.x()+11,box.y()+19),elided)
+                p.drawText(QPointF(box.x()+12, box.y()+19), elided)
+                p.setPen(QColor(muted))
                 p.setFont(body_font)
                 for i, line in enumerate(lines):
-                    p.drawText(QPointF(box.x()+11,box.y()+35+i*15),line)
+                    p.drawText(QPointF(box.x()+12, box.y()+35+i*15), line)
                 lagoon.cards.append((box, n['id']))
         finally:
             p.end()
@@ -387,51 +423,85 @@ class NotePreview(QTextBrowser):
         return QImage()
 
 
-class NotePane(QWidget):
+class NotePane(QFrame):
     ROOT_FOLDER = 'Без архипелага'
     NO_PARENT = '— без главного острова —'
 
     def __init__(self, host, note):
-        super().__init__()
+        super().__init__(objectName='notePane')
         self.host, self.iid = host, note['id']
         self.saved_parent = note.get('parent', '')
         self.ready = False
         self.layout = QVBoxLayout(self)
-        self.layout.setContentsMargins(28, 21, 28, 20)
-        self.title = QLineEdit(note['title'], placeholderText='Название острова')
-        self.title.setFont(QFont('Noto Sans', 17, QFont.Weight.DemiBold))
-        self.layout.addWidget(self.title)
+        self.layout.setSpacing(9)
+        self.layout.setContentsMargins(15, 13, 15, 13)
 
-        meta = QHBoxLayout()
-        meta.addWidget(QLabel('Архипелаг:'))
-        self.folder = QComboBox()
-        self.folder.setMinimumWidth(150)
-        meta.addWidget(self.folder)
-        meta.addWidget(button('+', self.add_folder))
+        head = QHBoxLayout()
+        head.addWidget(button('‹  Карта', self.close_note, tooltip='К островам (Esc)'))
+        head.addWidget(label('РЕДАКТОР ЗАМЕТКИ', 'section'))
+        head.addStretch(1)
         self.catalog = QCheckBox('Главный остров')
         self.catalog.setChecked(note.get('kind') == 'catalog')
-        meta.addWidget(self.catalog)
-        meta.addStretch()
-        self.layout.addLayout(meta)
+        head.addWidget(self.catalog)
+        head.addWidget(button('Сохранить', self.save, role='primary', tooltip='Ctrl+S'))
+        self.layout.addLayout(head)
 
-        parent_row = QHBoxLayout()
-        parent_row.addWidget(QLabel('Связан с главным островом:'))
-        self.parent = QComboBox()
-        self.parent.setMinimumWidth(220)
-        parent_row.addWidget(self.parent)
-        parent_row.addStretch()
-        self.layout.addLayout(parent_row)
+        self.title = QLineEdit(note['title'], objectName='noteTitle', placeholderText='Название острова')
+        self.title.setAccessibleName('Название острова')
+        self.title.setFont(QFont('Noto Sans', 16, QFont.Weight.DemiBold))
+        self.layout.addWidget(self.title)
+
+        settings = QFrame(objectName='editorSettings')
+        grid = QGridLayout(settings)
+        grid.setContentsMargins(10, 7, 10, 8)
+        grid.setVerticalSpacing(3)
+        grid.setHorizontalSpacing(10)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        self.folder = GlassCombo()
+        self.folder.setAccessibleName('Архипелаг')
+        add = button('+', self.add_folder, tooltip='Создать архипелаг')
+        add.setAccessibleName('Создать архипелаг')
+        self.parent = GlassCombo()
+        self.parent.setAccessibleName('Связь с главным островом')
+        self.parent.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.parent.setMinimumContentsLength(12)
+        self.structure = GlassCombo()
+        self.structure.setAccessibleName('Строение на главном острове')
+        for key, name in STRUCTURE_LABELS.items():
+            self.structure.addItem(name, key)
+        self.structure.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.structure.setMinimumContentsLength(12)
+        self.structure.currentIndexChanged.connect(self.on_structure_changed)
+        self.sand = GlassCombo()
+        self.sand.setAccessibleName('Цвет песка архипелага')
+        for index, color in enumerate(PASTELS, 1):
+            self.sand.addItem(color_icon(color), f'Песок {index}', color)
+        self.sand.activated.connect(self.pick_palette_sand)
+        grid.addWidget(label('АРХИПЕЛАГ', 'section'), 0, 0)
+        grid.addWidget(label('СВЯЗЬ С ГЛАВНЫМ ОСТРОВОМ', 'section'), 0, 1)
+        grid.addWidget(field_in_row(self.folder, add), 1, 0)
+        grid.addWidget(self.parent, 1, 1)
+        grid.addWidget(label('СТРОЕНИЕ', 'section'), 2, 0)
+        grid.addWidget(label('ПЕСОК АРХИПЕЛАГА', 'section'), 2, 1)
+        grid.addWidget(self.structure, 3, 0)
+        grid.addWidget(field_in_row(self.sand, button('Цвет…', self.custom_sand,
+                                                     tooltip='Выбрать цвет песка')), 3, 1)
+        self.layout.addWidget(settings)
 
         tools = QHBoxLayout()
-        tools.addWidget(button('Жирный', lambda: self.wrap('**', '**')))
-        tools.addWidget(button('Курсив', lambda: self.wrap('*', '*')))
-        fonts = QComboBox()
+        tools.setSpacing(5)
+        bold = button('B', lambda: self.wrap('**', '**'), role='format', tooltip='Жирный (Ctrl+B)')
+        bold.setAccessibleName('Жирный текст')
+        tools.addWidget(bold)
+        italic = button('I', lambda: self.wrap('*', '*'), role='format', tooltip='Курсив (Ctrl+I)')
+        italic.setAccessibleName('Курсив')
+        tools.addWidget(italic)
+        fonts = GlassCombo()
         fonts.addItems(['Шрифт', *FONTS])
-        fonts.activated.connect(lambda i: self.font_choice(fonts,i))
+        fonts.activated.connect(lambda i: self.font_choice(fonts, i))
         tools.addWidget(fonts)
-        tools.addWidget(button('Цвет текста', self.pick_color))
-        self.toggle = button('Просмотр', self.preview)
-        tools.addWidget(self.toggle)
+        tools.addWidget(button('Цвет', self.pick_color, tooltip='Цвет текста'))
         menu_button = QToolButton(text='Вставка ▾')
         menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         insert_menu = QMenu(menu_button)
@@ -453,18 +523,23 @@ class NotePane(QWidget):
             ('Определение сноски', lambda: self.insert_block('[^1]: Текст сноски')),
 
         )
-        for label, action in insert_items:
-            insert_menu.addAction(label, action)
+        for menu_label, action in insert_items:
+            insert_menu.addAction(menu_label, action)
         menu_button.setMenu(insert_menu)
         tools.addWidget(menu_button)
-        tools.addStretch()
+        tools.addStretch(1)
+        self.toggle = button('Просмотр', self.preview, tooltip='Переключить Markdown и предпросмотр')
+        tools.addWidget(self.toggle)
         self.layout.addLayout(tools)
 
         self.pages = QStackedWidget()
         self.source = QPlainTextEdit(note['content'])
+        self.source.setAccessibleName('Текст заметки Markdown')
+        self.source.setFont(QFont('Noto Sans Mono', 11))
         self.source.setUndoRedoEnabled(True)
         self.source.setTabStopDistance(QFontMetrics(self.source.font()).horizontalAdvance(' ') * 4)
         self.reading = NotePreview()
+        self.reading.setAccessibleName('Предпросмотр заметки')
         self.reading.document().setDefaultFont(QFont('Noto Sans', 11))
         self.reading.anchorClicked.connect(self.open_link)
         self.pages.addWidget(self.source)
@@ -472,24 +547,10 @@ class NotePane(QWidget):
         self.layout.addWidget(self.pages, 1)
 
         footer = QHBoxLayout()
-        footer.addWidget(button('← К островам', self.close_note))
-        footer.addWidget(button('Сохранить', self.save))
-        footer.addStretch()
-        self.structure = QComboBox()
-        self.structure.setAccessibleName('Строение на главном острове')
-        for key, label in STRUCTURE_LABELS.items():
-            self.structure.addItem(label, key)
-        self.structure.currentIndexChanged.connect(self.on_structure_changed)
-        footer.addWidget(QLabel('Строение:'))
-        footer.addWidget(self.structure)
-        self.sand = QComboBox()
-        self.sand.setAccessibleName('Цвет песка архипелага')
-        for index, color in enumerate(PASTELS, 1):
-            self.sand.addItem(color_icon(color), f'Песок {index}', color)
-        self.sand.activated.connect(self.pick_palette_sand)
-        footer.addWidget(self.sand)
-        footer.addWidget(button('Цвет песка…', self.custom_sand))
-        footer.addWidget(button('Удалить остров', self.remove))
+        self.mode_badge = label('MARKDOWN', 'badge')
+        footer.addWidget(self.mode_badge)
+        footer.addStretch(1)
+        footer.addWidget(button('Удалить остров', self.remove, role='danger'))
         self.layout.addLayout(footer)
 
         self.fill_folders(note.get('folder', ''))
@@ -504,6 +565,7 @@ class NotePane(QWidget):
         QShortcut(QKeySequence('Ctrl+I'), self, activated=lambda: self.wrap('*', '*'))
         QShortcut(QKeySequence('Ctrl+K'), self, activated=self.insert_link)
         QShortcut(QKeySequence('Ctrl+Shift+I'), self, activated=self.insert_image)
+        QShortcut(QKeySequence('Ctrl+Return'), self, activated=self.preview)
         QShortcut(QKeySequence('Escape'), self, activated=self.close_note)
 
     # ---------------- archipelago / catalog helpers ----------------
@@ -623,6 +685,7 @@ class NotePane(QWidget):
     def activate_source(self):
         self.pages.setCurrentWidget(self.source)
         self.toggle.setText('Просмотр')
+        self.mode_badge.setText('MARKDOWN')
         self.source.setFocus()
 
     def insert_text(self, text):
@@ -748,12 +811,15 @@ class NotePane(QWidget):
         try:
             self.reading.note_dir = self.host.store.note_directory(self.iid)
             self.reading.legacy_root = self.host.store.dir / 'attachments' / self.iid
+            self.reading.document().setDefaultStyleSheet(preview_css(self.host.lagoon.night))
             self.reading.setHtml(render_markdown(self.source.toPlainText(), plain_checkboxes=True))
         except (ImportError, OSError, ValueError) as exc:
             QMessageBox.warning(self, 'Ошибка предпросмотра Markdown', str(exc))
             return
         self.pages.setCurrentWidget(self.reading)
         self.toggle.setText('Редактировать')
+        self.mode_badge.setText('ПРЕДПРОСМОТР')
+        self.reading.setFocus()
 
     def save(self):
         try:
@@ -772,8 +838,8 @@ class NotePane(QWidget):
         self.host.refresh_folder_filter()
         self.host.lagoon.geometry_dirty = True
         self.host.lagoon.frame_pending = True
-        self.host.status.setText('Заметка сохранена')
         self.host.filter(self.host.search.text())
+        self.host.status.setText('Заметка сохранена')
         return True
 
     def close_note(self):
@@ -803,72 +869,109 @@ class Window(QMainWindow):
         self.selected = None
         self.editor = None
         self.setWindowTitle('Ocean Notes')
-        self.resize(1240, 740)
-        self.setMinimumSize(710, 480)
+        self.resize(1240, 760)
+        self.setMinimumSize(815, 610)
         root = QWidget(objectName='shell')
         self.setCentralWidget(root)
         columns = QHBoxLayout(root)
-        columns.setContentsMargins(0,0,0,0)
-        columns.setSpacing(0)
+        columns.setContentsMargins(13, 13, 13, 13)
+        columns.setSpacing(12)
+
         side = QFrame(objectName='sidebar')
-        side.setFixedWidth(211)
+        side.setFixedWidth(205)
         rail = QVBoxLayout(side)
-        rail.setContentsMargins(17,22,17,17)
-        rail.setSpacing(11)
-        name = QLabel('Ocean Notes')
-        name.setFont(QFont('Noto Sans', 17, QFont.Weight.DemiBold))
-        rail.addWidget(name)
-        rail.addSpacing(17)
-        self.home = button('◈   Все острова', self.all_islands, rail=True)
+        rail.setContentsMargins(11, 12, 11, 11)
+        rail.setSpacing(7)
+        brand = QFrame(objectName='brand')
+        mast = QHBoxLayout(brand)
+        mast.setContentsMargins(6, 8, 6, 8)
+        mast.setSpacing(4)
+        mast.addWidget(LagoonOrb())
+        title = QVBoxLayout()
+        title.setSpacing(1)
+        name = label('Ocean Notes')
+        name.setFont(QFont('Noto Sans', 14, QFont.Weight.Bold))
+        title.addWidget(name)
+        title.addWidget(label('АТЛАС ЗАМЕТОК', 'section'))
+        mast.addLayout(title, 1)
+        rail.addWidget(brand)
+        rail.addSpacing(7)
+        rail.addWidget(label('НАВИГАЦИЯ', 'section'))
+        self.home = button('◈   Карта островов', self.all_islands, rail=True,
+                           tooltip='Карта всех островов и сброс фильтра')
         self.home.setCheckable(True)
         self.home.setChecked(True)
         rail.addWidget(self.home)
-        rail.addWidget(button('+    Новая заметка', self.create_note, rail=True))
-        rail.addWidget(button('▤    Новый архипелаг', self.create_folder, rail=True))
-        rail.addWidget(button('▦    Упорядочить', self.arrange_islands, rail=True))
-        self.motion = button('Ⅱ    Остановить волны', self.pause, rail=True)
-        rail.addWidget(self.motion)
-        self.night_switch = button('☾    Ночь', self.toggle_night, rail=True)
+        rail.addWidget(button('+   Архипелаг', self.create_folder, rail=True,
+                              tooltip='Создать архипелаг для заметок'))
+        rail.addWidget(button('▦   Упорядочить', self.arrange_islands, rail=True,
+                              tooltip='Разместить острова группами по архипелагам'))
+        rail.addSpacing(7)
+        rail.addWidget(label('АТМОСФЕРА', 'section'))
+        self.night_switch = button('☾   Ночь', self.toggle_night, rail=True)
         self.night_switch.setCheckable(True)
         self.night_switch.setAccessibleName('Ночной режим лагуны')
-        self.night_switch.setToolTip('Сменить день и ночь на карте')
+        self.night_switch.setToolTip('Сменить день и ночь на карте и в редакторе')
         rail.addWidget(self.night_switch)
-        rail.addWidget(button('?    Управление', self.help, rail=True))
-        rail.addStretch()
-        self.status = QLabel('')
+        self.motion = button('Ⅱ   Пауза волн', self.pause, rail=True,
+                             tooltip='Остановить или запустить анимацию воды')
+        self.motion.setCheckable(True)
+        rail.addWidget(self.motion)
+        rail.addStretch(1)
+
+        status_card = QFrame(objectName='statusCard')
+        status_box = QVBoxLayout(status_card)
+        status_box.setContentsMargins(9, 7, 9, 7)
+        status_box.setSpacing(2)
+        self.scene_mode = label('ДНЕВНАЯ ЛАГУНА', 'section')
+        status_box.addWidget(self.scene_mode)
+        self.status = label('', 'muted')
         self.status.setWordWrap(True)
-        self.status.setStyleSheet('color:#50696a;')
-        rail.addWidget(self.status)
+        self.status.setMinimumHeight(29)
+        status_box.addWidget(self.status)
+        rail.addWidget(status_card)
+        rail.addWidget(button('?   Управление', self.help, rail=True, tooltip='F1'))
         columns.addWidget(side)
+
         right = QWidget()
         content = QVBoxLayout(right)
-        content.setContentsMargins(0,0,0,0)
-        content.setSpacing(0)
-        tools = QFrame(objectName='toolbar')
-        row = QHBoxLayout(tools)
-        row.setContentsMargins(20,13,20,13)
-        self.search = QLineEdit(placeholderText='Поиск по островам…', clearButtonEnabled=True)
-        self.search.setMaximumWidth(320)
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(9)
+        self.map_tools = QFrame(objectName='toolbar')
+        row = QHBoxLayout(self.map_tools)
+        row.setContentsMargins(13, 9, 13, 9)
+        row.setSpacing(8)
+        self.search = QLineEdit(objectName='search', placeholderText='Найти заметку…',
+                                clearButtonEnabled=True)
         self.search.setAccessibleName('Поиск по островам')
+        self.search.setToolTip('Поиск в названии и тексте (Ctrl+F)')
         self.search.textChanged.connect(self.filter)
-        row.addWidget(self.search,1)
-        self.folder_filter = QComboBox()
-        self.folder_filter.setMinimumWidth(165)
+        row.addWidget(self.search, 1)
+        self.folder_filter = GlassCombo()
+        self.folder_filter.setMinimumContentsLength(14)
+        self.folder_filter.setMaximumWidth(228)
+        self.folder_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.folder_filter.setAccessibleName('Фильтр по архипелагам')
+        self.folder_filter.setToolTip('Показать заметки выбранного архипелага')
         self.folder_filter.currentIndexChanged.connect(self.filter_folder)
         row.addWidget(self.folder_filter)
-        row.addStretch(1)
-        row.addWidget(button('+  Создать остров',self.create_note))
-        content.addWidget(tools)
+        self.new_note_button = button('+  Новый остров', self.create_note, role='primary', tooltip='Ctrl+N')
+        row.addWidget(self.new_note_button)
+        content.addWidget(self.map_tools)
+        scene = QFrame(objectName='sceneFrame')
+        scene_layout = QVBoxLayout(scene)
+        scene_layout.setContentsMargins(5, 5, 5, 5)
         self.stack = QStackedWidget()
         self.lagoon = Lagoon(self)
+        self.stack.addWidget(self.lagoon)
+        scene_layout.addWidget(self.stack, 1)
+        content.addWidget(scene, 1)
+        columns.addWidget(right, 1)
+
         night = self.display_settings.value('lagoon/night', False, type=bool)
         self.night_switch.setChecked(night)
-        self.night_switch.setText('☀    День' if night else '☾    Ночь')
         self.lagoon.set_night(night, immediate=True)
-        self.stack.addWidget(self.lagoon)
-        content.addWidget(self.stack,1)
-        columns.addWidget(right,1)
+        self.apply_chrome(night)
         QShortcut(QKeySequence('Ctrl+N'), self, activated=self.create_note)
         QShortcut(QKeySequence('Ctrl+F'), self, activated=self.find)
         QShortcut(QKeySequence('F1'), self, activated=self.help)
@@ -924,14 +1027,28 @@ class Window(QMainWindow):
 
     def pause(self):
         self.lagoon.paused = not self.lagoon.paused
-        self.motion.setText('▷    Включить волны' if self.lagoon.paused else 'Ⅱ    Остановить волны')
+        self.motion.setChecked(self.lagoon.paused)
+        self.motion.setText('▷   Запустить волны' if self.lagoon.paused else 'Ⅱ   Пауза волн')
+
+    def apply_chrome(self, night):
+        self.setPalette(palette(night))
+        self.setStyleSheet(stylesheet(night))
+        self.night_switch.setText('☀   День' if night else '☾   Ночь')
+        self.scene_mode.setText('НОЧНАЯ ЛАГУНА' if night else 'ДНЕВНАЯ ЛАГУНА')
+        if self.editor is not None and self.editor.pages.currentWidget() is self.editor.reading:
+            scroll = self.editor.reading.verticalScrollBar()
+            position = scroll.value()
+            self.editor.reading.document().setDefaultStyleSheet(preview_css(night))
+            self.editor.reading.setHtml(render_markdown(
+                self.editor.source.toPlainText(), plain_checkboxes=True))
+            scroll.setValue(position)
+        self.lagoon.overlay.update()
 
     def toggle_night(self, enabled):
         self.lagoon.set_night(enabled)
-        self.night_switch.setText('☀    День' if enabled else '☾    Ночь')
+        self.night_switch.setChecked(enabled)
+        self.apply_chrome(enabled)
         self.display_settings.setValue('lagoon/night', enabled)
-        if enabled:
-            self.status.setText('Ночь. Опустите камеру правой кнопкой, чтобы увидеть небо.')
 
     def help(self):
         QMessageBox.information(
@@ -940,7 +1057,7 @@ class Window(QMainWindow):
             'Перетаскивание — перемещение камеры.\n'
             'Правая кнопка — поворот и наклон. Колесо — масштаб.\n'
             '«Ночь» меняет освещение, воду и небо; «День» возвращает дневной вид.\n'
-            'Ctrl+N — новая заметка, Ctrl+F — поиск.\n\n'
+            'Ctrl+N — новая заметка, Ctrl+F — поиск, Ctrl+Enter — предпросмотр.\n\n'
             'Каждая директория — архипелаг со своим цветом песка.\n'
             'В редакторе можно включить «Главный остров» и выбрать\n'
             'главный остров для связи с заметкой.')
@@ -1004,11 +1121,13 @@ class Window(QMainWindow):
         self.editor = NotePane(self,note)
         self.stack.addWidget(self.editor)
         self.stack.setCurrentWidget(self.editor)
+        self.map_tools.hide()
         self.home.setChecked(False)
         self.editor.title.setFocus()
 
     def show_map(self):
         self.stack.setCurrentWidget(self.lagoon)
+        self.map_tools.show()
         if self.editor:
             self.stack.removeWidget(self.editor)
             self.editor.deleteLater()
@@ -1063,7 +1182,7 @@ def main():
     QSurfaceFormat.setDefaultFormat(fmt)
     app = QApplication(sys.argv)
     app.setFont(QFont('Noto Sans',10))
-    app.setStyleSheet(STYLE)
+    app.setStyle('Fusion')
     try:
         store = Store()
         if store.first_run:

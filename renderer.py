@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 
+from landmarks import SCULPTURE_SWATCHES
 from OpenGL.raw.GL.VERSION.GL_2_0 import glVertexAttribPointer as set_vertex_attribute
 
 import numpy as np
@@ -166,7 +167,7 @@ void main() {
         water += vec3(1.,.85,.59) * (1.25*pow(glint,480.)+.18*pow(glint,36.));
     }
     float foam = (1.-smoothstep(.03,.29,abs(edge+.11*sin(p.x*8.+p.y*5.-uTime*1.9))))*.52;
-    foam += smoothstep(.245,.32,s.x)*.19;
+    foam += smoothstep(.245,.32,s.x)*.19*(1.-smoothstep(24.,85.,distanceToEye));
     vec3 dayFoam = vec3(.91,.99,.93);
     water = mix(water,dayFoam,foam*(uLagoon ? .84 : fine));
 
@@ -247,6 +248,14 @@ float detail(vec3 p, float frequency) {
     return (noise3(q)-.5)*aa;
 }
 vec3 material(vec3 p, vec3 n, vec3 base) {
+    if (vMaterial == 3) {
+        // Aged olive bronze: broad oxidation, small casting pits and
+        // a warmer undertone where exposed high points catch the light.
+        float patina = smoothstep(-.21,.22,detail(p,14.)+.74*detail(p,37.));
+        float pits = max(0.,-detail(p,173.)-.09);
+        return base * mix(vec3(1.06,1.00,.92),vec3(.87,.96,.89),patina)
+               * (1.-.55*pits);
+    }
     if (vMaterial != 1) {
         // Fine mineral/wood grain on the model without changing its palette.
         return base * (1. + .14*detail(p*vec3(1.7,.65,1.7),54.) + .10*detail(p,21.));
@@ -281,6 +290,12 @@ void main() {
     float fill = max(dot(n,normalize(vec3(.39,.42,.81))),0.);
     vec3 night = surface*vec3(.46,.57,.74)*(.62+.09*n.y+.43*moonDiff+.22*fill);
     night += vec3(.048,.080,.139)*rim*moonDiff;
+    if (vMaterial == 3) {
+        float bronzeSpec = pow(max(dot(n,normalize(eye+uSunDir)),0.),23.);
+        float moonSpec = pow(max(dot(n,normalize(eye+uMoonDir)),0.),34.);
+        day += surface * (.26 * fill) + vec3(.20,.17,.11) * (.36*bronzeSpec+.23*rim);
+        night += vec3(.082,.107,.137) * (.28*moonSpec+.37*rim);
+    }
     if (vMaterial == 2) {
         night = vColor*vec3(1.,.84,.59)*(.88+.12*moonDiff);
         day += vec3(.09,.10,.10)*rim;
@@ -337,7 +352,9 @@ def pack_island_mesh(pieces):
     material = [np.ones(len(pieces[0][0]), dtype=np.float32)]
     for _, _, colors in pieces[1:]:
         markers = (np.abs(colors - LIT_GLASS) < 1e-5).all(axis=1)
-        material.append(np.where(markers, 2., 0.).astype(np.float32))
+        bronze = np.logical_or.reduce(
+            [(np.abs(colors - swatch) < 1e-5).all(axis=1) for swatch in SCULPTURE_SWATCHES])
+        material.append(np.where(bronze, 3., np.where(markers, 2., 0.)).astype(np.float32))
     return (*[np.concatenate(arrays) for arrays in zip(*pieces)], np.concatenate(material))
 
 

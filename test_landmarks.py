@@ -33,3 +33,19 @@ class LandmarkTests(unittest.TestCase):
         self.assertGreater(np.ptp(figure[:,1]), .59)
         self.assertGreater(np.ptp(figure[:,0]), .33)
         self.assertEqual(make_structure('none', .33, .9), [])
+
+    def test_reference_pose_extends_the_right_arm_at_shoulder_height(self):
+        import numpy as np
+        from landmarks import SCULPTURE_SWATCHES, make_structure
+        (vertices, _, colors), = make_structure('lenin', 0., 1.)
+        is_figure = np.logical_or.reduce(
+            [np.all(np.isclose(colors, swatch), axis=1) for swatch in SCULPTURE_SWATCHES])
+        figure = vertices[is_figure]
+        extended_hand = figure[figure[:, 0] < -.40]
+        self.assertGreater(len(extended_hand), 50)
+        self.assertGreater(extended_hand[:, 1].min(), .96)
+        self.assertLess(extended_hand[:, 1].max(), 1.05)
+        self.assertLess(figure[:, 0].min(), -.45)
+        self.assertLess(figure[:, 0].max(), .20)
+        self.assertTrue(.43 < figure[:, 1].min() < .45)
+        self.assertTrue(1.09 < figure[:, 1].max() < 1.16)

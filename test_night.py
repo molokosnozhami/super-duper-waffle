@@ -9,8 +9,9 @@ import unittest
 @unittest.skipUnless(all(importlib.util.find_spec(m) for m in ('numpy', 'OpenGL')),
                      'requires renderer dependencies')
 class MaterialTests(unittest.TestCase):
-    def test_batch_keeps_terrain_and_emissive_window_materials(self):
+    def test_batch_keeps_terrain_emissive_window_and_bronze_materials(self):
         import numpy as np
+        from landmarks import SCULPTURE_SWATCHES
         from renderer import LIT_GLASS, pack_island_mesh
 
         def triangle(color):
@@ -20,10 +21,11 @@ class MaterialTests(unittest.TestCase):
         terrain = triangle((.37, .49, .24))
         stone = triangle((.39, .40, .42))
         windows = triangle(LIT_GLASS)
-        vertices, normals, colors, materials = pack_island_mesh([terrain, stone, windows])
+        figure = [triangle(swatch) for swatch in SCULPTURE_SWATCHES]
+        vertices, normals, colors, materials = pack_island_mesh([terrain, stone, windows, *figure])
         self.assertEqual(len(vertices), len(normals))
         self.assertEqual(len(vertices), len(colors))
-        np.testing.assert_array_equal(materials, [1, 1, 1, 0, 0, 0, 2, 2, 2])
+        np.testing.assert_array_equal(materials, [1]*3 + [0]*3 + [2]*3 + [3]*12)
         self.assertEqual(materials.dtype, np.float32)
 
 
