@@ -34,6 +34,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from theme import apply_theme, recess, TIDE, WELL, SHELL, MIST, SUN, INK
 from editor import NoteEditor
+from island_appearance import folder_character_totals, island_content_length, island_scale, vegetation_count
+from island_map import paint_island
 from storage import Store          # noqa: E402
 import layout as archipelago_layout  # noqa: E402
 
@@ -59,7 +61,7 @@ Ocean Notes — ваши заметки как острова в океане
   «Песок архипелага»  — пастельный цвет всех островов директории
 
 Каждая заметка — отдельный Markdown-файл в
-~/.local/share/ocean-notes/notes/<архипелаг>/
+~/.local/share/ocean-notes/notes/<архипелаг>/<id>.note/<id>.md
 """
 
 
@@ -214,13 +216,11 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self._close_app)
 
     # ---------------- islands data <-> meshes ----------------
-    def _island_scale(self, isl: dict) -> float:
-        from islandgen import island_scale
-        content_len = len(isl.get("content", "")) + len(isl.get("title", ""))
-        return round(island_scale(content_len, isl.get("kind", "note")), 3)
-
     def _rebuild_all_islands(self):
-        self.scale_map = {i["id"]: self._island_scale(i) for i in self.store.islands}
+        totals = folder_character_totals(self.store.islands)
+        self.note_lengths = {i["id"]: island_content_length(i, totals) for i in self.store.islands}
+        self.scale_map = {i["id"]: island_scale(self.note_lengths[i["id"]], i.get("kind", "note"))
+                          for i in self.store.islands}
         self._refresh_folder_choices()
         self._refresh_list()
 
@@ -615,44 +615,21 @@ class App:
                 cv.create_oval((px+cx)/2-3, (py+cy)/2-3, (px+cx)/2+3, (py+cy)/2+3,
                                fill="#fff4cf", outline="")
 
-        # острова
+        # Far islands first, so foreground land and landmarks stay visible.
         items = []
-        for isl in self.store.islands:
-            p = positions.get(isl["id"])
-            if not p:
-                continue
-            sx, sy, dist = p
-            s = self.scale_map.get(isl["id"], 1.5)
+        visible = sorted((i for i in self.store.islands if i["id"] in positions),
+                         key=lambda i: positions[i["id"]][2], reverse=True)
+        for isl in visible:
+            sx, sy, dist = positions[isl["id"]]
+            s = self.scale_map.get(isl["id"], 1.15)
             rpx = max(10.0, s * 420.0 / max(dist, 1.0))
-            bob = math.sin(now * 0.9 + isl["x"] * 0.7 + isl["z"] * 0.5) * 3
-            sy += bob
+            if sx + 1.5*rpx < 0 or sx - 1.5*rpx > cw or sy + 1.5*rpx < 0 or sy - 1.5*rpx > ch:
+                continue
+            sy += math.sin(now * .9 + isl["x"] * .7 + isl["z"] * .5) * 3
             sel = isl["id"] == self.selected_id
             sand = self.store.folder_color(isl.get("folder", ""))
-            # тень/ореол
-            if sel:
-                cv.create_oval(sx - rpx * 1.5, sy - rpx * 1.5,
-                               sx + rpx * 1.5, sy + rpx * 1.5,
-                               outline="#f2c14e", width=3)
-            # пляж
-            cv.create_oval(sx - rpx, sy - rpx * 0.62, sx + rpx, sy + rpx * 0.62,
-                           fill=sand, outline="#b98d4f", width=1)
-            # поросль
-            g = int(rpx * 0.45)
-            cv.create_oval(sx - g, sy - g * 1.4, sx + g, sy,
-                           fill="#2e8b57", outline="#1d6b41")
-            # пальмочки
-            if rpx > 16:
-                for li in range(3):
-                    a = math.pi * (0.15 + 0.35 * li)
-                    lx = sx + math.cos(a) * rpx * 0.4
-                    ly = sy - rpx * 0.5
-                    cv.create_line(sx, sy - rpx * 0.1, lx, ly - g * 0.8,
-                                   fill="#7a5230", width=max(2, int(rpx * 0.08)))
-                    cv.create_oval(lx - g * 0.5, ly - g * 1.3, lx + g * 0.5, ly - g * 0.3,
-                                   fill="#27ae60", outline="")
-            if isl.get("kind") == "catalog":
-                cv.create_text(sx, sy - rpx * 0.78, text="★", fill="#ffe08a",
-                               font=self.hi_font)
+            plants = vegetation_count(self.note_lengths.get(isl["id"], 0), isl.get("kind", "note"))
+            paint_island(cv, sx, sy, rpx, isl, sand, sel, plants)
             label = (isl["title"] or "Без названия").strip()[:22]
             if isl.get("kind") == "catalog":
                 label = "★ " + label

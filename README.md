@@ -1,59 +1,61 @@
 # Ocean Notes
 
-A desktop notebook where each note is an island. Explore a 3D ocean with clear turquoise shallows, moving waves, and sunlight on the water, or use the lightweight 2D map. Both views share the same notes and editor.
+Заметки как острова в океане. Исследуйте лагуну с волнами и мелководьем в 3D или откройте лёгкую 2D-карту. Оба режима используют одни и те же заметки и разметку.
 
-## Run on EndeavourOS
+## Запуск на EndeavourOS
 
-From the `workspace` folder:
-
-```bash
-bash start-ocean-notes.sh
-```
-
-You need Python and Tk. On a fresh EndeavourOS install:
+Из корня репозитория:
 
 ```bash
 sudo pacman -S --needed python tk
-```
-
-The default view is a single desktop window with an interactive 3D lagoon. It needs PyQt6, graphics drivers with OpenGL 3.3 or newer, and the project’s Python dependencies. Install Qt and XWayland on EndeavourOS if they are not already installed:
-
-```bash
-sudo pacman -S --needed python-pyqt6 xorg-xwayland
-```
-
-Then install the Python dependencies into a local virtual environment:
-
-```bash
-python3 -m venv .venv
-```
-
-```bash
-.venv/bin/python -m pip install -r ocean_notes/requirements-3d.txt
-```
-
-The launcher automatically uses `.venv` for 3D if it exists. If 3D cannot start, it prints the reason and falls back to 2D. To choose 2D directly:
-
-```bash
+python3 -m venv --system-site-packages .venv
+.venv/bin/python -m pip install -r requirements-editor.txt
 bash start-ocean-notes.sh --2d
 ```
 
-## Work with notes
+Для 3D нужны PyQt6, XWayland (если вы используете Wayland) и драйвер с OpenGL 3.3+:
 
-Click a card to open its note, or press **Ctrl+N** to create one. **Ctrl+F** focuses search; **Enter** opens the first match. Drag to pan, right-drag to orbit, and scroll to zoom. Pause the waves from the sidebar. Press **F1** for controls.
+```bash
+sudo pacman -S --needed python-pyqt6 xorg-xwayland
+.venv/bin/python -m pip install -r requirements-3d.txt
+bash start-ocean-notes.sh
+```
 
-In the editor, select text, then use **Курсив** (italic), **Шрифт** (font), and **Цвет текста** (text color). **Просмотр** switches to the formatted preview, and **Редактировать** returns to Markdown source. Headings, bold, italic, inline code, lists, task lists, quotes and horizontal rules are previewed. **Ctrl+S** saves; **Esc** or closing the editor saves and exits. Fonts and colors are stored in limited inline HTML spans; other Markdown readers may hide those styles. Standard Markdown italics and plain text remain readable. Raw HTML is not run in the preview.
+Если 3D не запустится из-за графики или недостающих пакетов, скрипт попробует открыть 2D. Если вы обновляете уже установленную копию, установите зависимости редактора в её `.venv` той же командой `pip install -r requirements-editor.txt`.
 
-## Archipelagos and catalogs
+## Редактор
 
-Notes can be grouped into archipelago directories. Use **Новый архипелаг** (or the **+** button in the editor) to create one; the destination selector controls where a new island is placed. Creating an archipelago also creates its **catalog note** — the main island placed at the center of that archipelago.
+Нажмите на остров, чтобы открыть его заметку. В 3D **Ctrl+N** создаёт заметку, **Ctrl+F** ищет по карте; в 2D создаёт заметку **N**. **F1** открывает справку. В редакторе **Ctrl+S** сохраняет, **Ctrl+F** ищет в тексте. Закрытие заметки тоже сохраняет изменения.
 
-Islands from one directory are packed close together, while different directories are spread apart. **Упорядочить** rebuilds that layout at any time.
+Пишите прямо в Markdown или используйте панель форматирования. Оба режима понимают CommonMark с расширениями в стиле GitHub: заголовки, выделение, зачёркивание, списки и задачи, цитаты, ссылки, изображения, таблицы, код и сноски. Предпросмотр не исполняет введённый HTML и не загружает изображения из интернета. «Вставить изображение из файла» копирует его в папку заметки: вложение остаётся с ней при переносе между архипелагами. Ссылки на внешние изображения сохраняются в Markdown, но сами картинки не открываются автоматически. Цвет и шрифт, заданные встроенными кнопками, сохраняются как ограниченные HTML-стили.
 
-Each archipelago has its own sand color (shared by all its islands). Pick a pastel shade or a custom color from **Песок архипелага** in the editor.
+## Каталоги и архипелаги
 
-A catalog is the main note of an archipelago: it is a big island (2–3× larger) in the center. In the editor you can choose a structure for it: manor, izba, castle, tower, skyscraper, or a stone statue of V. I. Lenin. Island size and richness grow with note content (+5% per 1000 characters).
+**Новый архипелаг** создаёт каталог, центральный остров с каменистым берегом, зелёным плато и дорожкой. Базовый линейный размер каталога в 2,5 раза больше обычного острова. В редакторе каталога выберите усадьбу, избу, замок, башню, небоскрёб или каменную статую В. И. Ленина.
 
-A subordinate note selects its catalog in **Подчинён каталогу**, which draws a visible tether line to the catalog. Deleting a catalog keeps its subordinate notes and simply removes the link.
+Островы линейно увеличиваются на 5% за 1000 символов Markdown: например, 2000 символов дают +10%. У каталога учитывается текст всех заметок в его архипелаге, включая его собственный; у обычного острова только его текст. Детали ландшафта растут вместе с островом, а число растений постепенно увеличивается до предела, чтобы не перегружать карту.
 
-Notes are stored in `~/.local/share/ocean-notes/notes/` (or `$XDG_DATA_HOME/ocean-notes/notes/` if set), each as a UTF-8 `.md` file under its archipelago directory. Keep the top `---` metadata block intact when editing a file outside the app; its values use JSON syntax. Archipelago colors live in `archipelagos.json` beside the notes folder. Existing notes are migrated automatically and the old `islands.json` is left untouched as a backup. Close the app before editing the files externally or starting another instance.
+**Подчинён каталогу** рисует связь между островами. Удаление каталога убирает связь, но не удаляет подчинённые заметки. **Упорядочить** собирает острова по архипелагам. **Песок архипелага** меняет общий оттенок пляжей.
+
+## Файлы
+
+Одна заметка — одна директория `<id>.note/` и один файл `<id>.md` внутри неё. Путь по умолчанию:
+
+```text
+~/.local/share/ocean-notes/notes/
+  <архипелаг>/
+    <id>.note/
+      <id>.md
+      assets/
+```
+
+При заданном `XDG_DATA_HOME` заметки лежат в `$XDG_DATA_HOME/ocean-notes/notes/`. Заметки без архипелага хранятся прямо под `notes/`. Старые плоские Markdown-файлы переносятся при первом запуске. Старый `islands.json`, если он есть, сохраняется как резервная копия. Чтобы вернуться к старой версии программы, сначала сделайте копию каталога данных: старая версия не знает новый формат директорий.
+
+При ручном редактировании закройте приложение и не меняйте блок метаданных между `---` в начале файла. Его значения записаны в синтаксисе JSON.
+
+## Тесты
+
+```bash
+.venv/bin/python -m unittest discover -v
+bash -n start-ocean-notes.sh
+```

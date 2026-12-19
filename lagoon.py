@@ -2,15 +2,12 @@
 from __future__ import annotations
 
 from hashlib import blake2s
-from html import escape
 import math
 import importlib.util
-import os
 import sys
 import sysconfig
 import time
 from pathlib import Path
-from urllib.parse import quote
 
 # Use the distro Qt bindings in the project venv when they are available.
 if importlib.util.find_spec('PyQt6') is None and sys.prefix != sys.base_prefix:
@@ -22,7 +19,7 @@ try:
     from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
     from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QIcon,
                              QImage, QKeySequence, QLinearGradient, QPainter, QPen,
-                             QPixmap, QShortcut, QSurfaceFormat)
+                             QPixmap, QShortcut, QSurfaceFormat, QTextDocument)
     from PyQt6.QtOpenGLWidgets import QOpenGLWidget
     from PyQt6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QFrame, QGraphicsDropShadowEffect,
                                  QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
@@ -35,8 +32,12 @@ except ImportError as exc:
     print(f'Could not load 3D dependencies: {exc}', file=sys.stderr)
     raise SystemExit(75) from exc
 
-from islandgen import island_growth, island_scale, island_meshes
-from markdown_notes import FONTS, inline, preview_line, render_markdown, markdown_completion
+from island_appearance import (folder_character_totals, island_content_length, island_scale,
+                               landmark_detail, vegetation_count)
+from islandgen import island_meshes
+from markdown_notes import FONTS, inline
+from markdown_preview import (fenced_code, markdown_link, prefix_lines, render_markdown,
+                              resolve_image, save_image, verified_image)
 import layout as archipelago_layout
 from storage import PASTELS, STRUCTURE_LABELS, Store
 
@@ -82,6 +83,7 @@ class Lagoon(QOpenGLWidget):
         self.host = host
         self.renderer = OceanRenderer()
         self.meshes = {}
+        self.scales = {}
         self.cards = []
         self.view_projection = None
         self.overlay = CardOverlay(self)
@@ -134,7 +136,7 @@ class Lagoon(QOpenGLWidget):
     def frame(self):
         islands = self.host.store.islands
         self.target[:] = 0
-        self.yaw, self.pitch = -.10, 1.18
+        self.yaw, self.pitch = -.24, .96
         self.distance = 30.
         if islands:
             for k, coord in ((0, 'x'), (2, 'z')):
@@ -144,8 +146,11 @@ class Lagoon(QOpenGLWidget):
             right = np.array([forward[1], -forward[0]])
             points = np.array([(n['x'], n['z']) for n in islands]) - self.target[[0, 2]]
             aspect = max(self.width(), 1) / max(self.height(), 1)
-            half_h = max(np.abs(points @ forward)) * math.sin(self.pitch) + 5.3
-            half_w = max(np.abs(points @ right)) + 5.3
+            totals = folder_character_totals(islands)
+            padding = np.array([max(3., island_scale(island_content_length(n, totals),
+                                n.get('kind', 'note'), base=2.1) * 1.1) for n in islands])
+            half_h = max(np.abs(points @ forward) * math.sin(self.pitch) + padding)
+            half_w = max(np.abs(points @ right) + padding)
             self.distance = max(22., max(half_h, half_w / aspect) / math.tan(FOV / 2) * 1.14)
         self.frame_pending = False
         self.update()
@@ -169,19 +174,24 @@ class Lagoon(QOpenGLWidget):
             self.frame()
         if self.geometry_dirty:
             batch = {}
+            totals = folder_character_totals(self.host.store.islands)
+            self.scales = {}
             for n in self.host.store.islands:
                 iid = n['id']
                 color = self.host.store.folder_color(n.get('folder', ''))
                 kind = n.get('kind', 'note')
                 structure = n.get('structure', 'none') if kind == 'catalog' else 'none'
-                content_len = len(n.get('content', '')) + len(n.get('title', ''))
-                growth = island_growth(content_len)
-                sig = (color, kind, structure, content_len)
+                content_len = island_content_length(n, totals)
+                self.scales[iid] = island_scale(content_len, kind, base=2.1)
+                sig = (color, kind, structure, vegetation_count(content_len, kind),
+                       landmark_detail(content_len) if kind == 'catalog' else 0)
                 if iid not in self.meshes or self.meshes[iid][0] != sig:
                     seed = int.from_bytes(blake2s(iid.encode(), digest_size=4).digest(), 'big')
-                    self.meshes[iid] = sig, island_meshes(color, seed, kind=kind,
-                                                          structure=structure,
-                                                          content_len=content_len)
+                    pieces = island_meshes(color, seed, kind=kind, structure=structure,
+                                            content_len=content_len)
+                    # These local meshes share their transform, so keep one
+                    # draw call and one VAO per island.
+                    self.meshes[iid] = sig, [tuple(np.concatenate(arrays) for arrays in zip(*pieces))]
                 batch[iid] = self.meshes[iid]
             self.meshes = batch
             self.renderer.upload_islands({iid: item[1] for iid, item in batch.items()})
@@ -192,16 +202,13 @@ class Lagoon(QOpenGLWidget):
         self.renderer.set_viewport()
         eye = self.camera()
         islands = self.host.store.islands
-        scales = {n['id']: island_scale(
-            len(n.get('content', '')) + len(n.get('title', '')), n.get('kind', 'note'), base=2.1
-        ) for n in islands}
         from OpenGL.GL import (glDisable, glDepthMask, glColorMask, glUseProgram,
                                GL_SCISSOR_TEST, GL_BLEND, GL_TRUE)
         glDisable(GL_SCISSOR_TEST)
         glDisable(GL_BLEND)
         glDepthMask(GL_TRUE)
         glColorMask(True, True, True, True)
-        self.renderer.render(self.phase, eye, self.target, islands, self.host.selected, scales, {}, lagoon=True)
+        self.renderer.render(self.phase, eye, self.target, islands, self.host.selected, self.scales, {}, lagoon=True)
         vp = perspective(FOV, self.renderer.width/self.renderer.height, .1, 850.) @ look_at(eye, self.target, (0,1,0))
         glUseProgram(0)
         self.view_projection = vp
@@ -262,7 +269,15 @@ class CardOverlay(QWidget):
             visible = [n for n in lagoon.host.store.islands if lagoon.matching(n)]
             positions = {}
             for n in visible:
-                clip = vp @ np.array([n['x'], .65, n['z'], 1.])
+                if n.get('kind') == 'catalog':
+                    # Offset the card towards the near shore so it does not
+                    # cover the landmark at the summit.
+                    reach = 1.02 * lagoon.scales.get(n['id'], 5.25)
+                    x_offset, z_offset = math.sin(lagoon.yaw) * reach, math.cos(lagoon.yaw) * reach
+                    anchor = (n['x'] + x_offset, .16, n['z'] + z_offset, 1.)
+                else:
+                    anchor = (n['x'], .65, n['z'], 1.)
+                clip = vp @ np.array(anchor)
                 if clip[3] <= 0:
                     continue
                 x, y = (clip[0]/clip[3]+1)*w/2, (1-clip[1]/clip[3])*h/2
@@ -308,8 +323,9 @@ class CardOverlay(QWidget):
                     p.setBrush(QColor(36,65,55,alpha))
                     p.drawRoundedRect(shadow, 11, 11)
                 fill = QLinearGradient(box.topLeft(), box.bottomRight())
-                fill.setColorAt(0, QColor('#fffbed'))
-                fill.setColorAt(1, QColor('#f7eacd'))
+                is_catalog = n.get('kind') == 'catalog'
+                fill.setColorAt(0, QColor('#e9f1e5' if is_catalog else '#fffbed'))
+                fill.setColorAt(1, QColor('#cddfd2' if is_catalog else '#f7eacd'))
                 p.setBrush(fill)
                 p.setPen(QPen(QColor('#218985' if n['id']==lagoon.host.selected else '#fff9e7'), 1.5))
                 p.drawRoundedRect(box, 9, 9)
@@ -333,6 +349,29 @@ def color_icon(color):
     pix = QPixmap(14, 14)
     pix.fill(QColor(color))
     return QIcon(pix)
+
+
+class NotePreview(QTextBrowser):
+    """Render inert HTML; resolve images only from the active note's files."""
+
+    def __init__(self):
+        super().__init__(openExternalLinks=False, openLinks=False, readOnly=True)
+        self.note_dir = None
+        self.legacy_root = None
+
+    def loadResource(self, resource_type, url):
+        if resource_type != QTextDocument.ResourceType.ImageResource.value or self.note_dir is None:
+            return None
+        path = resolve_image(self.note_dir, url.toString(QUrl.ComponentFormattingOption.FullyEncoded),
+                             legacy_root=self.legacy_root)
+        if path is not None:
+            try:
+                payload, _ = verified_image(path)
+                return QImage.fromData(payload)
+            except (OSError, ValueError):
+                pass
+        # Do not let the stock browser try URL/absolute-path loading.
+        return QImage()
 
 
 class NotePane(QWidget):
@@ -371,7 +410,8 @@ class NotePane(QWidget):
         self.layout.addLayout(parent_row)
 
         tools = QHBoxLayout()
-        tools.addWidget(button('Курсив', lambda: self.wrap('*','*')))
+        tools.addWidget(button('Жирный', lambda: self.wrap('**', '**')))
+        tools.addWidget(button('Курсив', lambda: self.wrap('*', '*')))
         fonts = QComboBox()
         fonts.addItems(['Шрифт', *FONTS])
         fonts.activated.connect(lambda i: self.font_choice(fonts,i))
@@ -383,15 +423,22 @@ class NotePane(QWidget):
         menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         insert_menu = QMenu(menu_button)
         insert_items = (
-            ('Ссылка', lambda: self.wrap('[текст](', ')')),
+            ('Ссылка…', self.insert_link),
+            ('Изображение по ссылке…', lambda: self.insert_link(image=True)),
             ('Изображение из файла…', self.insert_image),
             ('Таблица', self.insert_table),
             ('Блок кода', self.insert_code_block),
             ('Цитата', lambda: self.prefix_lines('> ')),
             ('Маркированный список', lambda: self.prefix_lines('- ')),
-            ('Нумерованный список', lambda: self.prefix_lines('1. ')),
+            ('Нумерованный список', lambda: self.prefix_lines(lambda i: f'{i}. ')),
             ('Задача', lambda: self.prefix_lines('- [ ] ')),
             ('Разделитель', lambda: self.insert_block('---\n')),
+            ('Заголовок', lambda: self.prefix_lines('## ')),
+            ('Зачёркнутый текст', lambda: self.wrap('~~', '~~')),
+            ('Встроенный код', lambda: self.wrap('`', '`')),
+            ('Сноска', lambda: self.insert_text('[^1]')),
+            ('Определение сноски', lambda: self.insert_block('[^1]: Текст сноски')),
+
         )
         for label, action in insert_items:
             insert_menu.addAction(label, action)
@@ -404,17 +451,12 @@ class NotePane(QWidget):
         self.source = QPlainTextEdit(note['content'])
         self.source.setUndoRedoEnabled(True)
         self.source.setTabStopDistance(QFontMetrics(self.source.font()).horizontalAdvance(' ') * 4)
-        self.reading = QTextBrowser(openExternalLinks=False, openLinks=False)
-        self.reading.setReadOnly(True)
+        self.reading = NotePreview()
         self.reading.document().setDefaultFont(QFont('Noto Sans', 11))
         self.reading.anchorClicked.connect(self.open_link)
         self.pages.addWidget(self.source)
         self.pages.addWidget(self.reading)
         self.layout.addWidget(self.pages, 1)
-        self.completion = QComboBox()
-        self.completion.setEditable(False)
-        self.completion.hide()
-        self.layout.addWidget(self.completion)
 
         footer = QHBoxLayout()
         footer.addWidget(button('← К островам', self.close_note))
@@ -445,15 +487,10 @@ class NotePane(QWidget):
         self.sync_sand()
         self.sync_structure(note)
         QShortcut(QKeySequence('Ctrl+S'), self, activated=self.save)
-        QShortcut(QKeySequence('Ctrl+Z'), self.source, activated=self.source.undo)
-        QShortcut(QKeySequence('Ctrl+Shift+Z'), self.source, activated=self.source.redo)
-        QShortcut(QKeySequence('Ctrl+Y'), self.source, activated=self.source.redo)
         QShortcut(QKeySequence('Ctrl+B'), self, activated=lambda: self.wrap('**', '**'))
         QShortcut(QKeySequence('Ctrl+I'), self, activated=lambda: self.wrap('*', '*'))
-        QShortcut(QKeySequence('Ctrl+K'), self, activated=lambda: self.wrap('[текст](', ')'))
-        QShortcut(QKeySequence('Ctrl+F'), self, activated=self.find_in_note)
+        QShortcut(QKeySequence('Ctrl+K'), self, activated=self.insert_link)
         QShortcut(QKeySequence('Ctrl+Shift+I'), self, activated=self.insert_image)
-        self.source.textChanged.connect(self.refresh_markdown_completion)
         QShortcut(QKeySequence('Escape'), self, activated=self.close_note)
 
     # ---------------- archipelago / catalog helpers ----------------
@@ -570,72 +607,74 @@ class NotePane(QWidget):
         self.host.status.setText(f'Цвет песка «{folder or self.ROOT_FOLDER}» обновлён')
 
     # ---------------- editing ----------------
+    def activate_source(self):
+        self.pages.setCurrentWidget(self.source)
+        self.toggle.setText('Просмотр')
+        self.source.setFocus()
+
+    def insert_text(self, text):
+        self.activate_source()
+        cursor = self.source.textCursor()
+        cursor.insertText(text)
+        self.source.setTextCursor(cursor)
+
     def insert_block(self, text):
+        self.activate_source()
         cursor = self.source.textCursor()
         cursor.beginEditBlock()
         if cursor.hasSelection():
             cursor.removeSelectedText()
         prefix = '' if cursor.atBlockStart() else '\n\n'
-        cursor.insertText(prefix + text)
+        suffix = '' if cursor.atBlockEnd() else '\n\n'
+        cursor.insertText(prefix + text + suffix)
         cursor.endEditBlock()
         self.source.setTextCursor(cursor)
-        self.source.setFocus()
 
-    def prefix_lines(self, prefix):
+    def prefix_lines(self, marker):
+        self.activate_source()
         cursor = self.source.textCursor()
-        start = cursor.selectionStart()
-        end = cursor.selectionEnd()
-        cursor.setPosition(end)
-        cursor.movePosition(cursor.MoveOperation.StartOfLine)
-        end = cursor.position()
-        cursor.setPosition(start)
-        cursor.movePosition(cursor.MoveOperation.StartOfLine)
-        start = cursor.position()
-        lines = self.source.toPlainText()[start:end].splitlines() or ['']
-        cursor.beginEditBlock()
-        cursor.setPosition(start)
-        cursor.insertText('\n'.join(prefix + line for line in lines))
-        cursor.endEditBlock()
+        doc = cursor.document()
+        start = doc.findBlock(cursor.selectionStart())
+        end_pos = cursor.selectionEnd()
+        end = doc.findBlock(end_pos)
+        if cursor.hasSelection() and end.position() == end_pos:
+            end = end.previous()
+        cursor.setPosition(start.position())
+        cursor.setPosition(end.position() + end.length() - 1, cursor.MoveMode.KeepAnchor)
+        selected = cursor.selectedText().replace('\u2029', '\n')
+        fn = marker if callable(marker) else lambda _i: marker
+        cursor.insertText(prefix_lines(selected, fn))
+        cursor.setPosition(start.position(), cursor.MoveMode.KeepAnchor)
         self.source.setTextCursor(cursor)
-        self.source.setFocus()
 
     def insert_table(self):
         self.insert_block('| Столбец 1 | Столбец 2 |\n| --- | --- |\n| Значение | Значение |\n')
 
     def insert_code_block(self):
-        self.insert_block('```\nкод\n```\n')
+        selected = self.source.textCursor().selectedText().replace('\u2029', '\n')
+        self.insert_block(fenced_code(selected or 'код') + '\n')
+
+    def insert_link(self, *, image=False):
+        selected = self.source.textCursor().selectedText().replace('\u2029', ' ')
+        url, ok = QInputDialog.getText(self, 'Вставить ссылку', 'Адрес:')
+        if ok and url.strip():
+            self.insert_text(markdown_link(selected or ('изображение' if image else 'ссылка'),
+                                           url, image=image))
 
     def insert_image(self):
         path, _ = QFileDialog.getOpenFileName(self, 'Вставить изображение', '',
             'Изображения (*.png *.jpg *.jpeg *.gif *.bmp *.webp);;Все файлы (*)')
         if not path:
             return
-        source_path = Path(path).expanduser().resolve()
         try:
-            payload = source_path.read_bytes()
-            if len(payload) > 25 * 1024 * 1024:
-                raise ValueError('Изображение больше 25 МБ.')
-            image = QImage.fromData(payload)
-            if image.isNull() or image.width() * image.height() > 40_000_000:
-                raise ValueError('Файл не является допустимым изображением или слишком велик.')
-            suffix = source_path.suffix.lower()
-            if suffix not in {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'}:
-                raise ValueError('Формат изображения не поддерживается.')
-            store_root = self.host.store.dir.resolve()
-            note_path = (self.host.store._paths.get(self.iid)
-                         or self.host.store._path(self.iid, self.current_folder())).resolve()
-            asset_root = store_root / 'attachments' / self.iid
-            asset_root.mkdir(parents=True, exist_ok=True)
-            destination = asset_root / f'{blake2s(payload, digest_size=10).hexdigest()}{suffix}'
-            if not destination.exists():
-                destination.write_bytes(payload)
-            relative = Path(os.path.relpath(destination, note_path.parent)).as_posix()
-        except (OSError, ValueError) as exc:
+            url = save_image(self.host.store, self.iid, Path(path))
+        except (OSError, ValueError, ImportError) as exc:
             QMessageBox.warning(self, 'Не удалось вставить изображение', str(exc))
             return
-        self.insert_block(f'![{source_path.stem}]({quote(relative)})')
+        self.insert_text(markdown_link(Path(path).stem, url, image=True))
 
     def find_in_note(self):
+        self.activate_source()
         query, ok = QInputDialog.getText(self, 'Найти в заметке', 'Текст:')
         if not ok or not query:
             return
@@ -649,21 +688,17 @@ class NotePane(QWidget):
             self.host.status.setText('Совпадений нет')
 
     def open_link(self, url):
+        if url.isRelative() and not url.path() and url.hasFragment():
+            self.reading.scrollToAnchor(url.fragment())
+            return
         scheme = url.scheme().lower()
         if scheme not in {'http', 'https', 'mailto'}:
             self.host.status.setText('Открываются только http, https и mailto-ссылки')
             return
         QDesktopServices.openUrl(url)
 
-    def refresh_markdown_completion(self):
-        return
-
-    def refresh_context_actions(self):
-        return
-
     def wrap(self, before, after):
-        self.pages.setCurrentWidget(self.source)
-        self.toggle.setText('Просмотр')
+        self.activate_source()
         cursor = self.source.textCursor()
         if cursor.hasSelection():
             start = cursor.selectionStart()
@@ -677,8 +712,11 @@ class NotePane(QWidget):
             cursor.setPosition(end, cursor.MoveMode.KeepAnchor)
             self.source.setTextCursor(cursor)
         else:
-            self.host.status.setText('Выделите текст для форматирования')
-        self.source.setFocus()
+            cursor.insertText(before)
+            middle = cursor.position()
+            cursor.insertText(after)
+            cursor.setPosition(middle)
+            self.source.setTextCursor(cursor)
 
     def font_choice(self, box, i):
         if i:
@@ -690,34 +728,15 @@ class NotePane(QWidget):
         if color.isValid():
             self.wrap(f'<span style="color:{color.name()}">','</span>')
 
-    @staticmethod
-    def inline_html(text):
-        parts = []
-        for text_piece, tags in inline(text):
-            fragment = escape(text_piece)
-            for tag in reversed(tags):
-                if tag in ('bold', 'italic', 'code'):
-                    element = {'bold': 'b', 'italic': 'i', 'code': 'code'}[tag]
-                    fragment = f'<{element}>{fragment}</{element}>'
-                else:
-                    fragment = f'<span style="{escape(tag, quote=True)}">{fragment}</span>'
-            parts.append(fragment)
-        return ''.join(parts)
-
     def preview(self):
         if self.pages.currentWidget() is self.reading:
-            self.pages.setCurrentWidget(self.source)
-            self.toggle.setText('Просмотр')
+            self.activate_source()
             return
         try:
-            content = self.source.toPlainText()
-            rendered = render_markdown(content)
-            base = (self.host.store._paths.get(self.iid)
-                    or self.host.store._path(self.iid, self.current_folder())).parent
-            rendered = rendered.replace('src="', f'src="{base.as_uri()}/')
-            rendered = rendered.replace('href="', f'href="{base.as_uri()}/')
-            self.reading.setHtml(rendered)
-        except Exception as exc:
+            self.reading.note_dir = self.host.store.note_directory(self.iid)
+            self.reading.legacy_root = self.host.store.dir / 'attachments' / self.iid
+            self.reading.setHtml(render_markdown(self.source.toPlainText(), plain_checkboxes=True))
+        except (ImportError, OSError, ValueError) as exc:
             QMessageBox.warning(self, 'Ошибка предпросмотра Markdown', str(exc))
             return
         self.pages.setCurrentWidget(self.reading)
@@ -827,7 +846,7 @@ class Window(QMainWindow):
         content.addWidget(self.stack,1)
         columns.addWidget(right,1)
         QShortcut(QKeySequence('Ctrl+N'), self, activated=self.create_note)
-        QShortcut(QKeySequence('Ctrl+F'), self, activated=self.search.setFocus)
+        QShortcut(QKeySequence('Ctrl+F'), self, activated=self.find)
         QShortcut(QKeySequence('F1'), self, activated=self.help)
         self.search.returnPressed.connect(self.open_match)
         self.refresh_folder_filter()
@@ -857,6 +876,12 @@ class Window(QMainWindow):
         else:
             self.status.setText(f'Островов: {count}  ·  архипелагов: {folders}')
         self.lagoon.update()
+
+    def find(self):
+        if self.editor is not None:
+            self.editor.find_in_note()
+        else:
+            self.search.setFocus()
 
     def open_match(self):
         note = next((n for n in self.store.islands if self.lagoon.matching(n)), None)

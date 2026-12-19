@@ -1,9 +1,12 @@
 """Shared Markdown editor for the 3D navigator and the 2D map."""
 import re
 import tkinter as tk
-from tkinter import colorchooser, font, messagebox, simpledialog, ttk
+from pathlib import Path
+from tkinter import colorchooser, filedialog, font, messagebox, simpledialog, ttk
 
-from markdown_notes import FONTS, inline, preview_line
+from markdown_notes import FONTS
+from markdown_preview import fenced_code, markdown_link, prefix_lines, save_image
+from tk_markdown import show_markdown
 from storage import PASTELS, STRUCTURE_LABELS
 from theme import INK, MIST, SHELL, TIDE
 
@@ -16,7 +19,7 @@ class NoteEditor(tk.Toplevel):
         super().__init__(root)
         self.iid = note['id']
         self.store, self.changed, self.deleted = store, changed, deleted
-        self.geometry('720x620')
+        self.geometry('820x680')
         self.minsize(520, 420)
         self.configure(bg=MIST)
         self.title('Заметка — ' + (note['title'] or 'Без названия'))
@@ -28,6 +31,8 @@ class NoteEditor(tk.Toplevel):
         self.parent_map = {}
         self.previewing = False
         self.fonts = {}
+        self.preview_images = []
+        self.preview_link_count = 0
         self.message = tk.StringVar(self)
         area = ttk.Frame(self, style='Glass.TFrame', padding=16)
         area.pack(fill='both', expand=True)
@@ -68,7 +73,33 @@ class NoteEditor(tk.Toplevel):
 
         bar = ttk.Frame(area, style='Glass.TFrame')
         bar.pack(fill='x', pady=8)
-        ttk.Button(bar, text='Курсив', command=lambda: self.wrap('*', '*')).pack(side='left')
+        for label, style in [('Жирный', '**'), ('Курсив', '*'),
+                             ('Зачеркнуть', '~~'), ('Код', '`')]:
+            ttk.Button(bar, text=label, command=lambda mark=style: self.wrap(mark, mark)).pack(side='left')
+        insert = ttk.Menubutton(bar, text='Вставка')
+        actions_menu = tk.Menu(insert, tearoff=False)
+        headings = tk.Menu(actions_menu, tearoff=False)
+        for level in range(1, 7):
+            headings.add_command(label=f'Уровень {level}',
+                                 command=lambda n=level: self.format_lines(lambda _: '#' * n + ' '))
+        actions_menu.add_cascade(label='Заголовок', menu=headings)
+        for label, mark in [('Список', '- '), ('Список задач', '- [ ] '), ('Цитата', '> ')]:
+            actions_menu.add_command(label=label, command=lambda m=mark: self.format_lines(lambda _: m))
+        actions_menu.add_command(label='Нумерованный список',
+                                 command=lambda: self.format_lines(lambda n: f'{n}. '))
+        actions_menu.add_command(label='Блок кода', command=lambda: self.block(fenced_code(self.selection())))
+        actions_menu.add_command(label='Таблица', command=lambda: self.block(
+            '| Столбец 1 | Столбец 2 |\n| --- | --- |\n| Значение | Значение |'))
+        actions_menu.add_command(label='Разделитель', command=lambda: self.block('---'))
+        actions_menu.add_command(label='Ссылка', command=self.insert_link)
+        actions_menu.add_command(label='Изображение по ссылке',
+                                 command=lambda: self.insert_link(image=True))
+        actions_menu.add_command(label='Сноска', command=lambda: self.insert_text('[^1]'))
+        actions_menu.add_command(label='Определение сноски',
+                                 command=lambda: self.block('[^1]: Текст сноски'))
+        actions_menu.add_command(label='Изображение из файла', command=self.insert_image)
+        insert.configure(menu=actions_menu)
+        insert.pack(side='left', padx=4)
         menu = ttk.Menubutton(bar, text='Шрифт')
         choices = tk.Menu(menu, tearoff=False)
         for label, family in FONTS.items():
@@ -83,8 +114,20 @@ class NoteEditor(tk.Toplevel):
         self.body = self.make_text(undo=True)
         self.body.insert('1.0', note['content'])
         self.body.edit_reset()
-        self.body.pack(fill='both', expand=True)
-        self.preview = self.make_text()
+        self.body.pack(side='left', fill='both', expand=True)
+        self.preview = self.make_text(state='disabled')
+        self.scrollbar = ttk.Scrollbar(self.paper, command=self.body.yview)
+        self.scrollbar.pack(side='right', fill='y')
+        for widget in (self.body, self.preview):
+            widget.configure(yscrollcommand=self.scrollbar.set)
+        for key, command in (('b', lambda: self.wrap('**', '**')),
+                             ('i', lambda: self.wrap('*', '*')),
+                             ('k', self.insert_link),
+                             ('f', self.find_text),
+                             ('z', lambda: self.undo_edit(False)),
+                             ('y', lambda: self.undo_edit(True)),
+                             ('Shift-Z', lambda: self.undo_edit(True))):
+            self.bind(f'<Control-{key}>', self.keyboard(command))
         actions = ttk.Frame(area, style='Glass.TFrame')
         actions.pack(fill='x', pady=(8, 0))
         ttk.Button(actions, text='Сохранить', command=self.save).pack(side='left')
@@ -122,10 +165,6 @@ class NoteEditor(tk.Toplevel):
 
     def on_folder_changed(self, _event=None):
         self.refresh_parents()
-        # show structure for this folder's catalog
-        folder = self.selected_folder()
-        struct = self.store.folder_structure(folder)
-        self.structure_var.set(STRUCTURE_LABELS.get(struct, 'Без постройки'))
         self.message.set(f'Цвет песка архипелага задаёт оттенок всех островов.')
 
     def add_folder(self):
@@ -196,8 +235,9 @@ class NoteEditor(tk.Toplevel):
             self.toggle_preview()
         selected = self.body.tag_ranges('sel')
         if not selected:
-            self.message.set('Выделите текст для форматирования.')
-            self.body.focus_set()
+            pos = self.body.index('insert')
+            self.replace(pos, pos, before + after)
+            self.body.mark_set('insert', f'{pos}+{len(before)}c')
             return
         start, end = map(str, selected)
         text = self.body.get(start, end)
@@ -223,47 +263,111 @@ class NoteEditor(tk.Toplevel):
         if color:
             self.span('color', color)
 
+    def keyboard(self, command):
+        def handle(_event):
+            command()
+            return 'break'
+        return handle
+
+    def source(self):
+        if self.previewing:
+            self.toggle_preview()
+        self.body.focus_set()
+
+    def selection(self):
+        selected = self.body.tag_ranges('sel')
+        return self.body.get(*selected) if selected else ''
+
+    def replace(self, start, end, text):
+        self.body.edit_separator()
+        self.body.replace(start, end, text)
+        self.body.edit_separator()
+        self.body.tag_remove('sel', '1.0', 'end')
+        self.body.focus_set()
+
+    def format_lines(self, marker):
+        self.source()
+        selection = self.body.tag_ranges('sel')
+        a, b = map(str, selection) if selection else ('insert', 'insert')
+        start = self.body.index(a + ' linestart')
+        if selection and self.body.compare(b, '==', b + ' linestart'):
+            b += '-1c'
+        end = self.body.index(b + ' lineend')
+        self.replace(start, end, prefix_lines(self.body.get(start, end), marker))
+
+    def block(self, text):
+        self.source()
+        selection = self.body.tag_ranges('sel')
+        start, end = map(str, selection) if selection else ('insert', 'insert')
+        if not self.body.compare(start, '==', start + ' linestart'):
+            text = '\n\n' + text
+        self.replace(start, end, text + '\n\n')
+
+    def insert_text(self, text):
+        self.source()
+        selected = self.body.tag_ranges('sel')
+        self.replace(*(selected or ('insert', 'insert')), text)
+
+    def insert_link(self, *, image=False):
+        self.source()
+        url = simpledialog.askstring('Изображение' if image else 'Вставить ссылку',
+                                     'Адрес ссылки:', parent=self)
+        if url and url.strip():
+            label = self.selection() or ('Изображение' if image else 'Текст ссылки')
+            self.insert_text(markdown_link(label, url, image=image))
+
+    def insert_image(self):
+        self.source()
+        path = filedialog.askopenfilename(parent=self, title='Вставить изображение',
+                                           filetypes=[('Изображения', '*.png *.jpg *.jpeg *.gif *.bmp *.webp')])
+        if path:
+            try:
+                name = save_image(self.store, self.iid, path)
+                self.block(markdown_link(Path(path).stem, name, image=True))
+            except (OSError, ValueError, ImportError) as exc:
+                messagebox.showwarning('Не удалось вставить изображение', str(exc), parent=self)
+
+    def undo_edit(self, redo):
+        self.source()
+        try:
+            self.body.edit_redo() if redo else self.body.edit_undo()
+        except tk.TclError:
+            pass
+
+    def find_text(self):
+        self.source()
+        query = simpledialog.askstring('Найти в заметке', 'Текст:', parent=self)
+        if not query:
+            return
+        length = tk.IntVar(self)
+        match = self.body.search(query, 'insert+1c', 'end', nocase=True, count=length)
+        if not match:
+            match = self.body.search(query, '1.0', 'end', nocase=True, count=length)
+        if match:
+            self.body.tag_remove('sel', '1.0', 'end')
+            self.body.tag_add('sel', match, f'{match}+{length.get()}c')
+            self.body.mark_set('insert', match)
+            self.body.see(match)
+        self.message.set('' if match else 'Совпадений нет.')
+
     def toggle_preview(self):
-        self.previewing = not self.previewing
-        if not self.previewing:
+        if self.previewing:
+            self.previewing = False
             self.preview.pack_forget()
-            self.body.pack(fill='both', expand=True)
+            self.body.pack(side='left', fill='both', expand=True)
+            self.scrollbar.configure(command=self.body.yview)
             self.preview_button.configure(text='Просмотр')
             self.body.focus_set()
             return
+        try:
+            show_markdown(self, self.body.get('1.0', 'end-1c'))
+        except ImportError:
+            self.message.set('Установите зависимости редактора: requirements-editor.txt')
+            return
+        self.previewing = True
         self.body.pack_forget()
-        self.preview.configure(state='normal')
-        self.preview.delete('1.0', 'end')
-        for line in self.body.get('1.0', 'end-1c').splitlines():
-            info = preview_line(line)
-            kind = info['kind']
-            if kind == 'rule':
-                self.preview.insert('end', '─' * 38 + '\n', (self.tag(('rule',)),))
-                continue
-            tags = []
-            prefix = ' ' * info['indent']
-            if kind == 'heading':
-                tags.extend(('heading', f'h{info["level"]}'))
-            elif kind == 'quote':
-                tags.append('quote')
-                prefix += '▎ '
-            elif kind == 'task':
-                tags.append('task')
-                prefix += '☑ ' if info['done'] else '☐ '
-                if info['done']:
-                    tags.append('done')
-            elif kind == 'bullet':
-                tags.append('bullet')
-                prefix += '• '
-            if prefix:
-                self.preview.insert('end', prefix, (self.tag(tuple(tags)),) if tags else ())
-            for chunk, styles in inline(info['text']):
-                if chunk:
-                    self.preview.insert('end', chunk,
-                                        (self.tag(tuple(styles + tuple(tags))),) if styles or tags else ())
-            self.preview.insert('end', '\n')
-        self.preview.configure(state='disabled')
-        self.preview.pack(fill='both', expand=True)
+        self.preview.pack(side='left', fill='both', expand=True)
+        self.scrollbar.configure(command=self.preview.yview)
         self.preview_button.configure(text='Редактировать')
 
     def tag(self, tags):
@@ -276,7 +380,9 @@ class NoteEditor(tk.Toplevel):
                            weight='bold' if heading or 'bold' in tags else 'normal',
                            slant='italic' if 'italic' in tags or 'quote' in tags else 'roman')
             foreground = INK
-            if 'quote' in tags:
+            if 'link' in tags:
+                foreground = '#12517a'
+            elif 'quote' in tags:
                 foreground = '#4c736d'
             elif 'rule' in tags:
                 foreground = '#78a8a2'
@@ -290,7 +396,8 @@ class NoteEditor(tk.Toplevel):
             name = f'format-{len(self.fonts)}'
             face = font.Font(root=self, **options)
             self.preview.tag_configure(name, font=face, foreground=foreground,
-                                       overstrike=1 if 'done' in tags else 0)
+                                       overstrike='strike' in tags, underline='link' in tags,
+                                       offset=4 if 'sup' in tags else 0)
             self.fonts[tags] = (name, face)
         return self.fonts[tags][0]
 
