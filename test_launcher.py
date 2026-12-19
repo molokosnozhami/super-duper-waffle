@@ -8,7 +8,7 @@ import unittest
 
 
 class LauncherTests(unittest.TestCase):
-    def test_explicit_2d_and_3d_fallback(self):
+    def test_qt_only_launcher_propagates_result(self):
         with tempfile.TemporaryDirectory() as layout:
             root = Path(layout) / 'checkout'
             venv = root / '.venv' / 'bin'
@@ -25,9 +25,9 @@ class LauncherTests(unittest.TestCase):
             )
             fake_python.chmod(0o755)
             for args, status, code, output in (
-                (['--2d', '--test'], '0', 0, '-B main.py --test\n'),
+                (['--2d', '--test'], '0', 2, ''),
                 (['--test'], '0', 0, '-B lagoon.py --test\n'),
-                (['--test'], '75', 0, '-B lagoon.py --test\n-B main.py --test\n'),
+                (['--test'], '75', 75, '-B lagoon.py --test\n'),
                 ([], '1', 1, '-B lagoon.py\n'),
             ):
                 with self.subTest(args=args, status=status):

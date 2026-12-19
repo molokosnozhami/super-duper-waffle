@@ -3,16 +3,9 @@ from __future__ import annotations
 
 from hashlib import blake2s
 import math
-import importlib.util
 import sys
-import sysconfig
 import time
 from pathlib import Path
-
-# Use the distro Qt bindings in the project venv when they are available.
-if importlib.util.find_spec('PyQt6') is None and sys.prefix != sys.base_prefix:
-    sys.path.append(sysconfig.get_path('platlib', vars={'base': sys.base_prefix,
-                                                        'platbase': sys.base_exec_prefix}))
 
 try:
     import numpy as np
@@ -29,7 +22,7 @@ try:
 except ImportError as exc:
     if __name__ != '__main__':
         raise
-    print(f'Could not load 3D dependencies: {exc}', file=sys.stderr)
+    print(f'Не удалось загрузить зависимости. Установите их из requirements.txt: {exc}', file=sys.stderr)
     raise SystemExit(75) from exc
 
 from island_appearance import (folder_character_totals, island_content_length, island_scale,
@@ -376,7 +369,7 @@ class NotePreview(QTextBrowser):
 
 class NotePane(QWidget):
     ROOT_FOLDER = 'Без архипелага'
-    NO_PARENT = '— без каталога —'
+    NO_PARENT = '— без главного острова —'
 
     def __init__(self, host, note):
         super().__init__()
@@ -395,14 +388,14 @@ class NotePane(QWidget):
         self.folder.setMinimumWidth(150)
         meta.addWidget(self.folder)
         meta.addWidget(button('+', self.add_folder))
-        self.catalog = QCheckBox('Запись-каталог')
+        self.catalog = QCheckBox('Главный остров')
         self.catalog.setChecked(note.get('kind') == 'catalog')
         meta.addWidget(self.catalog)
         meta.addStretch()
         self.layout.addLayout(meta)
 
         parent_row = QHBoxLayout()
-        parent_row.addWidget(QLabel('Подчинён каталогу:'))
+        parent_row.addWidget(QLabel('Связан с главным островом:'))
         self.parent = QComboBox()
         self.parent.setMinimumWidth(220)
         parent_row.addWidget(self.parent)
@@ -463,7 +456,7 @@ class NotePane(QWidget):
         footer.addWidget(button('Сохранить', self.save))
         footer.addStretch()
         self.structure = QComboBox()
-        self.structure.setAccessibleName('Строение на каталоге')
+        self.structure.setAccessibleName('Строение на главном острове')
         for key, label in STRUCTURE_LABELS.items():
             self.structure.addItem(label, key)
         self.structure.currentIndexChanged.connect(self.on_structure_changed)
@@ -581,7 +574,7 @@ class NotePane(QWidget):
         self.host.refresh_folder_filter()
         self.host.lagoon.geometry_dirty = True
         self.host.lagoon.frame_pending = True
-        self.host.status.setText(f'Архипелаг «{folder}» создан — каталог уже в центре')
+        self.host.status.setText(f'Архипелаг «{folder}» создан — главный остров уже в центре')
 
     def pick_palette_sand(self, index):
         color = self.sand.itemData(index)
@@ -910,8 +903,8 @@ class Window(QMainWindow):
             'Правая кнопка — поворот. Колесо — масштаб.\n'
             'Ctrl+N — новая заметка, Ctrl+F — поиск.\n\n'
             'Каждая директория — архипелаг со своим цветом песка.\n'
-            'В редакторе можно включить «Запись-каталог» и выбрать\n'
-            'родительский каталог для подчинённой заметки.')
+            'В редакторе можно включить «Главный остров» и выбрать\n'
+            'главный остров для связи с заметкой.')
 
     def create_folder(self):
         name, ok = QInputDialog.getText(self, 'Новый архипелаг',
@@ -929,7 +922,7 @@ class Window(QMainWindow):
             self.folder_filter.setCurrentIndex(index)
         self.lagoon.geometry_dirty = True
         self.lagoon.frame_pending = True
-        self.status.setText(f'Архипелаг «{folder}» создан. Его каталог уже стоит в центре.')
+        self.status.setText(f'Архипелаг «{folder}» создан. Его главный остров уже стоит в центре.')
         catalog = self.store.folder_catalog(folder)
         if catalog:
             self.open_note(catalog['id'])
@@ -1000,8 +993,8 @@ def seed(store):
     home = store.create_folder('Дом', structure='izba')
     catalog = store.folder_catalog(work)
     if catalog:
-        store.update(catalog['id'], title='Рабочий каталог',
-                     content='Главная запись архипелага «Работа».')
+        store.update(catalog['id'], title='Главный остров «Работа»',
+                     content='Главный остров архипелага «Работа».')
     store.add(title='Идеи для проекта',
               content='Эскизы, палитра и первые наброски',
               folder=work, parent=catalog['id'] if catalog else '', x=8, z=0)
@@ -1010,7 +1003,7 @@ def seed(store):
               folder=work, parent=catalog['id'] if catalog else '', x=0, z=8)
     home_catalog = store.folder_catalog(home)
     if home_catalog:
-        store.update(home_catalog['id'], title='Домашний каталог',
+        store.update(home_catalog['id'], title='Главный остров «Дом»',
                      content='Молоко, фрукты, кофе')
     store.add(title='Путешествие',
               content='Маршрут, билеты и отель у пляжа',

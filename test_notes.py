@@ -47,7 +47,7 @@ class NotesTests(unittest.TestCase):
             self.assertEqual(Store(directory).get(note['id'])['content'], 'original')
             self.assertEqual(len(list(store.notes_dir.iterdir())), 1)
 
-    def test_v1_flat_notes_migrate_independently_without_rewriting_markdown(self):
+    def test_v1_flat_notes_load_without_rewriting_markdown(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             (base / '.markdown-v1').touch()
@@ -59,21 +59,22 @@ class NotesTests(unittest.TestCase):
             flat = folder / 'abc.md'
             flat.write_text(encode(original), encoding='utf-8')
             docs = Store(directory)
-            new_path = folder / 'abc.note' / 'abc.md'
-            self.assertFalse(flat.exists())
+            new_path = flat
             self.assertTrue(new_path.exists())
             self.assertEqual(new_path.read_text(encoding='utf-8'), encode(original))
             self.assertEqual(docs.folders(), ['Учёба'])
             self.assertEqual(Store(directory).get('abc'), original)
 
-    def test_interrupted_flat_migration_can_be_restarted(self):
+    def test_interrupted_note_directory_migration_can_be_restarted(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             notes = base / 'notes'
             notes.mkdir()
             (base / '.markdown-v1').touch()
             for iid in ('first', 'second'):
-                (notes / f'{iid}.md').write_text(encode(dict(
+                note_dir = notes / f'{iid}.note'
+                note_dir.mkdir()
+                (note_dir / f'{iid}.md').write_text(encode(dict(
                     id=iid, title=iid, content=iid, color='#f6e7c1',
                     x=0, z=0, created=1, modified=2)), encoding='utf-8')
             real_rename = Path.rename
@@ -86,12 +87,12 @@ class NotesTests(unittest.TestCase):
             with patch('storage.Path.rename', interrupted):
                 with self.assertRaises(OSError):
                     Store(directory)
-            self.assertTrue((notes / 'first.note' / 'first.md').is_file())
-            self.assertTrue((notes / 'second.md').is_file())
+            self.assertTrue((notes / 'first.md').is_file())
+            self.assertTrue((notes / 'second.note' / 'second.md').is_file())
             resumed = Store(directory)
             self.assertEqual({note['content'] for note in resumed.islands}, {'first', 'second'})
             self.assertEqual(len(list(notes.rglob('*.md'))), 2)
-            self.assertTrue(all(path.parent.name.endswith('.note') for path in notes.rglob('*.md')))
+            self.assertTrue(all(path.parent == notes for path in notes.rglob('*.md')))
 
     def test_migration_and_moves_preserve_old_local_image_links(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -107,7 +108,7 @@ class NotesTests(unittest.TestCase):
                 content=f'![Фото](../attachments/abc/{filename})',
                 color='#f6e7c1', x=0, z=0, created=1, modified=2)), encoding='utf-8')
             docs = Store(directory)
-            relative = f'assets/{filename}'
+            relative = f'.assets/abc/{filename}'
             self.assertEqual(docs.get('abc')['content'], f'![Фото]({relative})')
             self.assertEqual((docs.note_directory('abc') / relative).read_bytes(), b'image payload')
             self.assertTrue((old_dir / filename).is_file())
@@ -117,6 +118,45 @@ class NotesTests(unittest.TestCase):
             self.assertTrue(docs.remove('abc'))
             self.assertEqual(Store(directory).folders(), ['Альбом'])
             self.assertTrue((docs.note_directory('abc', 'Альбом') / relative).is_file())
+
+    def test_flattens_note_directory_and_rebases_all_inserted_attachments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / '.note-directories-v1').touch()
+            old_dir = base / 'notes' / 'Работа' / 'abc.note'
+            assets = old_dir / 'assets'
+            assets.mkdir(parents=True)
+            (assets / 'image.png').write_bytes(b'image payload')
+            (old_dir / 'abc.md').write_text(encode(dict(
+                id='abc', title='Фото', content='![Фото](assets/image.png)',
+                folder='Работа', kind='catalog', structure='lenin',
+                color='#f4dcc9', x=0, z=0, created=1, modified=2)), encoding='utf-8')
+            docs = Store(directory)
+            self.assertEqual(docs.folders(), ['Работа'])
+            self.assertTrue((old_dir.parent / 'abc.md').is_file())
+            self.assertFalse(old_dir.exists())
+            self.assertEqual(docs.get('abc')['structure'], 'lenin')
+            self.assertEqual(docs.get('abc')['content'], '![Фото](.assets/abc/image.png)')
+            self.assertEqual((docs.attachment_directory('abc') / 'image.png').read_bytes(),
+                             b'image payload')
+            self.assertEqual(Store(directory).get('abc')['id'], 'abc')
+
+    def test_flattening_keeps_unrelated_files_but_does_not_list_them_as_folders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / '.note-directories-v1').touch()
+            old_dir = base / 'notes' / 'abc.note'
+            (old_dir / 'manual').mkdir(parents=True)
+            sidecar = old_dir / 'manual' / 'example.md'
+            sidecar.write_text('Unrelated user data', encoding='utf-8')
+            (old_dir / 'abc.md').write_text(encode(dict(
+                id='abc', title='Фото', content='Markdown', color='#f6e7c1',
+                x=0, z=0, created=1, modified=2)), encoding='utf-8')
+            for _ in range(3):
+                docs = Store(directory)
+                self.assertEqual(docs.folders(), [])
+                self.assertEqual([note['id'] for note in docs.islands], ['abc'])
+                self.assertEqual(sidecar.read_text(encoding='utf-8'), 'Unrelated user data')
 
     def test_failed_folder_move_preserves_original_directory_and_content(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -129,7 +169,7 @@ class NotesTests(unittest.TestCase):
                     docs.update(note['id'], folder=folder)
             self.assertEqual(docs.note_directory(note['id']), original)
             self.assertTrue(original.is_dir())
-            self.assertFalse(docs.note_directory(note['id'], folder).exists())
+            self.assertFalse((docs.note_directory(note['id'], folder) / f'{note["id"]}.md').exists())
             self.assertEqual(Store(directory).get(note['id'])['content'], 'original')
 
     def test_preview_combines_styles_and_leaves_html_inert(self):
@@ -155,7 +195,7 @@ class NotesTests(unittest.TestCase):
             note = store.add(title='План', content='x', folder=folder, kind='catalog')
             in_folder = store.note_directory(note['id']) / f'{note["id"]}.md'
             self.assertTrue(in_folder.exists())
-            self.assertEqual(in_folder.parent.parent, store.notes_dir / folder)
+            self.assertEqual(in_folder.parent, store.notes_dir / folder)
             self.assertEqual(store.folders(), [folder])
             self.assertIn('folder: "Работа"', in_folder.read_text(encoding='utf-8'))
             self.assertEqual(Store(directory).get(note['id'])['folder'], folder)

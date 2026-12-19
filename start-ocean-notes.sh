@@ -8,21 +8,12 @@ if [[ -x .venv/bin/python ]]; then
 fi
 
 if [[ ${1-} == --2d ]]; then
-    shift
-    exec "$python" -B main.py "$@"
+    printf '%s\n' 'Режим --2d удалён. Запускайте Ocean Notes без этого параметра.' >&2
+    exit 2
 fi
 
-# Prefer XWayland for the embedded GL view where an X display is available.
+# Use XWayland if available; respect an explicit Qt platform choice.
 if [[ -n ${DISPLAY-} && -z ${QT_QPA_PLATFORM-} ]]; then
     export QT_QPA_PLATFORM=xcb
 fi
-if "$python" -B lagoon.py "$@"; then
-    exit 0
-else
-    code=$?
-fi
-if [[ $code == 75 || $code == 134 || $code == 139 ]]; then
-    printf '%s\n' '3D is unavailable; opening the 2D map.' >&2
-    exec "$python" -B main.py "$@"
-fi
-exit "$code"
+exec "$python" -B lagoon.py "$@"

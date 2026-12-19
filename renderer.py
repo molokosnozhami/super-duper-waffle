@@ -1,4 +1,4 @@
-"""GL-рендерер «Океан заметок»: OpenGL 3.3 core через PyOpenGL + glfw.
+"""GL-рендерер «Океан заметок»: OpenGL 3.3 core через PyOpenGL в Qt.
 
 - Океан: процедурная сетка + вершинные волны, фрагментный шейдер с бликами,
   пеной, Fresnel-отражением неба и туманом.
@@ -13,7 +13,6 @@ import math
 
 from OpenGL.raw.GL.VERSION.GL_2_0 import glVertexAttribPointer as set_vertex_attribute
 
-import glfw
 import numpy as np
 from OpenGL.GL import *
 from OpenGL.GL.shaders import compileProgram, compileShader
@@ -228,32 +227,11 @@ def look_at(eye, center, up):
 class OceanRenderer:
     def __init__(self, width=1280, height=800):
         self.width, self.height = width, height
-        self.win = None
         self._isl_gl: dict[str, tuple[list, list]] = {}
 
     # ---------------- lifecycle ----------------
-    def init(self):
-        """Создать НЕЗАВИСИМОЕ GLFW-окно (основной 3D-интерфейс)."""
-        if not glfw.init():
-            raise RuntimeError(
-                "Не удалось инициализировать GLFW. Установите библиотеки:\n"
-                "На EndeavourOS проверьте установку GLFW и доступность дисплея (X11/Wayland).")
-        glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
-        glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
-        glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
-        glfw.window_hint(glfw.SAMPLES, 4)
-        self.win = glfw.create_window(self.width, self.height,
-                                      "Ocean Notes — заметки-острова", None, None)
-        if not self.win:
-            glfw.terminate()
-            raise RuntimeError("Не удалось создать окно")
-        glfw.make_context_current(self.win)
-        glfw.swap_interval(1)
-
-        self.init_gl()
-
     def init_gl(self):
-        """Compile and allocate in the current context, owned by GLFW or Qt."""
+        """Compile and allocate in the current context, owned by Qt."""
         self.prog_sky = compileProgram(compileShader(VERT_SKY, GL_VERTEX_SHADER),
                                        compileShader(FRAG_SKY, GL_FRAGMENT_SHADER))
         self.sky_vao = glGenVertexArrays(1)
@@ -403,18 +381,3 @@ class OceanRenderer:
 
     def set_viewport(self):
         glViewport(0, 0, self.width, self.height)
-
-    def should_close(self):
-        return glfw.window_should_close(self.win)
-
-    def swap(self):
-        glfw.swap_buffers(self.win)
-
-    def poll(self):
-        glfw.poll_events()
-
-    def destroy(self):
-        if self.win:
-            glfw.destroy_window(self.win)
-            self.win = None
-        glfw.terminate()

@@ -50,7 +50,7 @@ def render_markdown(source, *, plain_checkboxes=False):
 
 
 def resolve_image(note_dir, url, *, legacy_root=None):
-    """Permit only images inside a note, or backwards-compatible attachments."""
+    """Permit only images inside the archipelago, or backwards-compatible attachments."""
     try:
         parts = urlsplit(url)
         path = unquote(parts.path)
@@ -89,16 +89,15 @@ def verified_image(path):
 
 
 def save_image(store, iid, path):
-    """Copy an image into the note folder and return a portable Markdown URL."""
+    """Copy an image into the archipelago’s attachment store and return a portable Markdown URL."""
     source = Path(path)
     suffix = source.suffix.lower()
     if suffix not in IMAGE_EXTENSIONS:
         raise ValueError('Формат изображения не поддерживается.')
     payload, _ = verified_image(source)
-    directory = store.note_directory(iid).resolve()
-    assets = directory / 'assets'
+    assets = store.attachment_directory(iid)
     assets.mkdir(exist_ok=True, parents=True)
-    if assets.resolve() != assets:
+    if assets.is_symlink():
         raise ValueError('Папка вложений не должна быть символической ссылкой.')
     name = blake2s(payload, digest_size=16).hexdigest() + suffix
     try:
@@ -108,7 +107,7 @@ def save_image(store, iid, path):
         existing = assets / name
         if existing.is_symlink() or existing.stat().st_size != len(payload) or existing.read_bytes() != payload:
             raise ValueError('Не удалось безопасно сохранить вложение.')
-    return f'assets/{quote(name)}'
+    return f'.assets/{iid}/{quote(name)}'
 
 
 def markdown_link(label, url, *, image=False):

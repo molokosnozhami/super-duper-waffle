@@ -119,34 +119,5 @@ class QtEditorTests(unittest.TestCase):
             self.assertEqual(pane.source.toPlainText(), '🔭 first\n  second\nthird')
 
 
-class LightweightMapTests(unittest.TestCase):
-    def test_landmark_options_have_distinct_silhouettes(self):
-        from unittest.mock import Mock
-        from island_map import paint_landmark
-        from storage import STRUCTURE_LABELS
-
-        shapes = []
-        for kind in STRUCTURE_LABELS:
-            if kind == 'none':
-                continue
-            canvas = Mock()
-            paint_landmark(canvas, 100, 100, 80, kind)
-            self.assertTrue(canvas.mock_calls, kind)
-            shapes.append(repr(canvas.mock_calls))
-        self.assertEqual(len(shapes), 6)
-        self.assertEqual(len(set(shapes)), 6)
-
-    def test_catalog_terrain_draws_more_than_standard_island(self):
-        from unittest.mock import Mock
-        from island_map import paint_island
-
-        normal, catalog = Mock(), Mock()
-        paint_island(normal, 0, 0, 80, {'id': 'a'}, '#dec9ab', False, 4)
-        paint_island(catalog, 0, 0, 200, {'id': 'a', 'kind': 'catalog', 'structure': 'castle'},
-                     '#dec9ab', False, 8)
-        self.assertGreater(len(catalog.mock_calls), len(normal.mock_calls))
-        self.assertGreater(catalog.create_polygon.call_count, 3)
-
-
 if __name__ == '__main__':
     unittest.main()

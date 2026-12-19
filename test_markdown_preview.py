@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -79,32 +78,6 @@ print('<b>')
             store.create_folder('Остров')
             store.update(note['id'], folder='Остров')
             self.assertTrue(resolve_image(store.note_directory(note['id']), link).is_file())
-
-    @unittest.skipUnless(os.environ.get('DISPLAY'), 'Tk preview needs an X display')
-    def test_tk_editor_open_format_preview_and_save(self):
-        import tkinter as tk
-        from editor import NoteEditor
-
-        with tempfile.TemporaryDirectory() as work:
-            root = tk.Tk()
-            root.withdraw()
-            try:
-                store = Store(Path(work))
-                note = store.add(title='Тест', content='Волны\nМоре')
-                changed = []
-                editor = NoteEditor(root, store, note, lambda: changed.append(True), lambda _: None)
-                editor.body.tag_add('sel', '1.0', '2.end')
-                editor.format_lines(lambda n: f'{n}. ')
-                self.assertEqual(editor.body.get('1.0', 'end-1c'), '1. Волны\n2. Море')
-                editor.toggle_preview()
-                self.assertTrue(editor.previewing)
-                self.assertIn('2. Море', editor.preview.get('1.0', 'end-1c'))
-                self.assertTrue(editor.save())
-                self.assertTrue(changed)
-                editor.destroy()
-                self.assertEqual(Store(Path(work)).islands[0]['content'], '1. Волны\n2. Море')
-            finally:
-                root.destroy()
 
     def test_qt_checkbox_fallback(self):
         plain = render_markdown('- [x] Done\n- [ ] Pending', plain_checkboxes=True)

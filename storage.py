@@ -1,8 +1,6 @@
 """One Markdown file per island, grouped into real archipelago folders.
 
-Each island lives in its own visible directory: ``notes/<archipelago>/<id>.note/<id>.md``.
-The archipelago segment is omitted for root notes. Archipelago metadata
-lives next to, rather than inside, the notes tree.
+Each archipelago has its own directory of independent Markdown files.
 """
 from __future__ import annotations
 
@@ -115,6 +113,7 @@ class Store:
         self.file = self.dir / 'islands.json'
         self.marker = self.dir / '.markdown-v1'
         self.directory_marker = self.dir / '.note-directories-v1'
+        self.flat_marker = self.dir / '.archipelago-markdown-v1'
         self.colors_file = self.dir / 'archipelagos.json'
         self.first_run = not (self.marker.exists() or self.file.exists() or
                               any(self.notes_dir.rglob('*.md')))
@@ -140,11 +139,21 @@ class Store:
     def _path(self, iid, folder=''):
         if not isinstance(iid, str) or not ID_RE.fullmatch(iid):
             raise ValueError(f'invalid island ID: {iid!r}')
-        directory = self._archipelago_path(folder) / f'{iid}{NOTE_SUFFIX}'
-        path = directory / f'{iid}.md'
-        if directory.is_symlink() or path.is_symlink():
+        path = self._archipelago_path(folder) / f'{iid}.md'
+        if path.is_symlink():
             raise ValueError(f'invalid symbolic link for island: {iid!r}')
         return path
+
+    @staticmethod
+    def _assets_at(directory, iid):
+        base = directory / '.assets'
+        path = base / iid
+        if base.is_symlink() or path.is_symlink():
+            raise ValueError('symbolic links are not supported for attachments')
+        return path
+
+    def attachment_directory(self, iid):
+        return self._assets_at(self.note_directory(iid), iid)
 
     def note_directory(self, iid, folder=None):
         """Existing note directory, or its intended location in a given folder."""
@@ -338,7 +347,7 @@ class Store:
                                      and not _preserved_assets(directory / d))
                 rel = directory.relative_to(self.notes_dir)
                 named_id = directory.name.removesuffix(NOTE_SUFFIX)
-                container = (rel != Path('.') and directory.name.endswith(NOTE_SUFFIX)
+                container = (not self.flat_marker.exists() and rel != Path('.') and directory.name.endswith(NOTE_SUFFIX)
                              and bool(ID_RE.fullmatch(named_id))
                              and f'{named_id}.md' in filenames)
                 if container:
@@ -383,32 +392,44 @@ class Store:
             self.notes_dir.mkdir(parents=True, exist_ok=True)
             self._note_dirs = note_dirs
             self._paths = paths
-            # Validate the entire input before moving any file. Rename flat
-            # files, rather than copying and deleting them, so an interrupted
-            # migration leaves exactly one file under each ID.
-            moves = []
             for note in islands:
                 iid = note['id']
                 source = paths[iid]
                 destination = self._path(iid, note.get('folder', ''))
-                if source != destination:
-                    target = destination.parent
-                    if target.exists() and (not target.is_dir() or any(target.iterdir())):
-                        raise FileExistsError(f'Note directory conflicts with existing files: {target}')
-                    moves.append((iid, source, destination))
-            for iid, source, destination in moves:
-                destination.parent.mkdir(exist_ok=True)
+                if source == destination:
+                    continue
+                if destination.exists():
+                    raise FileExistsError(destination)
+                old_assets = source.parent / 'assets'
+                new_assets = self._assets_at(destination.parent, iid)
+                self._copy_assets(old_assets, new_assets)
+                # Rebase URLs to the shared hidden attachments directory.
+                content = re.sub(r'(\]\(<?|src=["\']|^ {0,3}\[[^\]\n]+\]:\s*<?)assets/',
+                                 lambda m: m[1] + f'.assets/{iid}/', note['content'], flags=re.M)
+                if content != note['content']:
+                    atomic_write(source, encode({**note, 'content': content}))
+                    note['content'] = content
+                # Preserve unrecognised sidecar files rather than deleting them.
+                saved = source.parent / PRESERVED_ASSETS
+                atomic_write(saved, '1\n')
                 source.rename(destination)
                 paths[iid] = destination
-                note_dirs.add(destination.parent)
+                if old_assets.is_dir() and not old_assets.is_symlink():
+                    shutil.rmtree(old_assets)
+                try:
+                    if not any(item != saved for item in source.parent.iterdir()):
+                        saved.unlink()
+                        source.parent.rmdir()
+                except OSError:
+                    pass
             for note in legacy:
                 if note['id'] not in paths:
                     self._write(note)
                     islands.append(note)
             if not self.marker.exists():
                 atomic_write(self.marker, '1\n')
-            if not migrated:
-                atomic_write(self.directory_marker, '1\n')
+            if not self.flat_marker.exists():
+                atomic_write(self.flat_marker, '1\n')
             self.islands = islands
             for note in islands:
                 content = self._upgrade_legacy_images(note)
@@ -443,7 +464,7 @@ class Store:
         destinations = re.compile(
             r'(!\[[^\]\n]*\]\()(?:(?:\.\./)+)attachments/' + re.escape(iid)
             + r'/([0-9a-f]{20}\.(?:png|jpe?g|gif|bmp|webp))(?=\))')
-        target_dir = self._paths[iid].parent / 'assets'
+        target_dir = self.attachment_directory(iid)
 
         def relocate(match):
             filename = match[2]
@@ -453,7 +474,7 @@ class Store:
                 return match[0]
             if target_dir.is_symlink() or target.is_symlink():
                 raise ValueError(f'{target}: symbolic links are not supported')
-            target_dir.mkdir(exist_ok=True)
+            target_dir.mkdir(parents=True, exist_ok=True)
             if not target.exists():
                 fd, temp = tempfile.mkstemp(dir=target_dir)
                 try:
@@ -464,9 +485,40 @@ class Store:
                     os.replace(temp, target)
                 finally:
                     Path(temp).unlink(missing_ok=True)
-            return match[1] + 'assets/' + filename
+            return match[1] + f'.assets/{iid}/' + filename
 
         return destinations.sub(relocate, note['content'])
+
+    @staticmethod
+    def _copy_assets(source, destination):
+        if source.is_symlink():
+            raise ValueError(f'Unsupported attachment symlink: {source}')
+        if not source.exists():
+            return
+        if not source.is_dir():
+            raise ValueError(f'Attachments must be in a directory: {source}')
+        for file in source.rglob('*'):
+            target = destination / file.relative_to(source)
+            if file.is_symlink() or target.is_symlink():
+                raise ValueError('Symbolic links in attachments are not supported')
+            if file.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif file.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() and target.read_bytes() != file.read_bytes():
+                    raise FileExistsError(target)
+                if not target.exists():
+                    fd, temp = tempfile.mkstemp(dir=target.parent)
+                    try:
+                        with os.fdopen(fd, 'wb') as out, file.open('rb') as asset:
+                            shutil.copyfileobj(asset, out)
+                            out.flush()
+                            os.fsync(out.fileno())
+                        os.replace(temp, target)
+                    finally:
+                        Path(temp).unlink(missing_ok=True)
+            else:
+                raise ValueError(f'Not a regular attachment: {file}')
 
     def _write(self, note, path=None):
         self._validate(note)
@@ -474,7 +526,6 @@ class Store:
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(path, encode(note))
         self._paths[note['id']] = path
-        self._note_dirs.add(path.parent)
 
     # ---------------- mutations ----------------
     def add(self, title='', content='', x=0.0, z=0.0, color=None,
@@ -566,18 +617,21 @@ class Store:
         old_path = self._paths.get(iid) or self._path(iid, note.get('folder', ''))
         new_path = self._path(iid, updated.get('folder', ''))
         if new_path != old_path:
-            # Move the dedicated directory intact, retaining relative assets.
-            if new_path.parent.exists():
-                raise FileExistsError(new_path.parent)
-            old_path.parent.rename(new_path.parent)
+            if new_path.exists():
+                raise FileExistsError(new_path)
+            old_assets = self._assets_at(old_path.parent, iid)
+            new_assets = self._assets_at(new_path.parent, iid)
+            self._copy_assets(old_assets, new_assets)
+            old_path.rename(new_path)
         try:
             self._write(updated, new_path)
         except (OSError, ValueError, TypeError):
             if new_path != old_path:
-                new_path.parent.rename(old_path.parent)
+                new_path.rename(old_path)
             raise
-        if new_path != old_path:
-            self._note_dirs.discard(old_path.parent)
+        if new_path != old_path and old_assets.is_dir():
+            # The new note is committed. A failed cleanup only leaves a safe copy.
+            shutil.rmtree(old_assets, ignore_errors=True)
         note.update(updated)
         # Keep colours in sync across the archipelago when a note moves/loads.
         if 'folder' in changes or 'color' in changes:
@@ -602,18 +656,9 @@ class Store:
             if child.get('parent') == iid:
                 self.update(child['id'], parent='')
         path = self._paths.get(iid) or self._path(iid, note.get('folder', ''))
-        # Keep user-added files, but don't mistakenly expose a deleted
-        # note's attachments as new archipelagos when the app reopens.
-        if path.parent.is_dir() and any(item != path for item in path.parent.iterdir()):
-            atomic_write(path.parent / PRESERVED_ASSETS, '1\n')
         path.unlink(missing_ok=True)
         self._paths.pop(iid, None)
-        # Keep user-added files, but remove an empty dedicated directory.
-        try:
-            path.parent.rmdir()
-        except OSError:
-            pass
-        self._note_dirs.discard(path.parent)
+        # Keep attachments for manual recovery; hidden directories are not archipelagos.
         self.islands.remove(note)
         return True
 
