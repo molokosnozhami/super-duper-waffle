@@ -9,7 +9,7 @@ from pathlib import Path
 
 try:
     import numpy as np
-    from PyQt6.QtCore import QPointF, QRectF, QSettings, Qt, QTimer, QUrl
+    from PyQt6.QtCore import QPoint, QPointF, QRectF, QSettings, Qt, QTimer, QUrl
     from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QIcon,
                              QImage, QKeySequence, QLinearGradient, QPainter, QPen,
                              QPixmap, QShortcut, QSurfaceFormat, QTextDocument)
@@ -18,7 +18,8 @@ try:
                                  QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
                                  QFileDialog, QPlainTextEdit, QPushButton, QStackedWidget, QTextBrowser,
                                  QToolButton, QVBoxLayout, QWidget)
-    from aero_theme import GlassCombo, LagoonOrb, card_colors, palette, place_card, preview_css, stylesheet
+    from aero_theme import GlassCombo, LagoonOrb, card_colors, palette, place_card, preview_css
+    from tropic_chrome import GlassAction, GlassPanel, liquid_styles
     from renderer import OceanRenderer, look_at, pack_island_mesh, perspective
 except ImportError as exc:
     if __name__ != '__main__':
@@ -148,25 +149,50 @@ class Lagoon(QOpenGLWidget):
         return not self.query or self.query in (note['title'] + '\n' + note['content']).casefold()
 
     def frame(self):
+        # Nearly overhead by default; right-drag can still reveal the horizon.
         islands = self.host.store.islands
-        self.target[:] = 0
-        self.yaw, self.pitch = -.24, .96
-        self.distance = 30.
+        if self.folder_filter is not None:
+            islands = [n for n in islands if (n.get('folder') or '') == self.folder_filter]
+        self.target[:] = 0.
+        self.yaw, self.pitch = -.17, 1.18
+        self.distance = 18.
         if islands:
-            for k, coord in ((0, 'x'), (2, 'z')):
-                values = [n[coord] for n in islands]
-                self.target[k] = (min(values) + max(values)) / 2
             forward = np.array([math.sin(self.yaw), math.cos(self.yaw)])
             right = np.array([forward[1], -forward[0]])
-            points = np.array([(n['x'], n['z']) for n in islands]) - self.target[[0, 2]]
+            centres = np.array([(n['x'],n['z']) for n in islands])
             aspect = max(self.width(), 1) / max(self.height(), 1)
             totals = folder_character_totals(islands)
-            padding = np.array([max(3., island_scale(island_content_length(n, totals),
-                                n.get('kind', 'note'), base=2.1) * 1.1) for n in islands])
-            half_h = max(np.abs(points @ forward) * math.sin(self.pitch) + padding)
-            half_w = max(np.abs(points @ right) + padding)
-            self.distance = max(22., max(half_h, half_w / aspect) / math.tan(FOV / 2) * 1.14)
+            padding = np.array([island_scale(island_content_length(n, totals),
+                                n.get('kind', 'note'), base=2.1)*1.12 for n in islands])
+            centre_x, centre_z = centres @ right, centres @ forward
+            midx = ((centre_x-padding).min() + (centre_x+padding).max())*.5
+            midz = ((centre_z-padding).min() + (centre_z+padding).max())*.5
+            # Project bounding samples instead of a fixed map radius. Near
+            # islands and taller monuments need slightly more perspective room.
+            angle = np.linspace(0, math.tau, 12, endpoint=False)
+            x = (centre_x-midx)[:,None] + np.cos(angle)*padding[:,None]
+            z = (centre_z-midz)[:,None] + np.sin(angle)*padding[:,None]
+            y = np.array([radius*(1.38 if n.get('kind') == 'catalog' else .72)
+                          for n,radius in zip(islands,padding)])[:,None]
+            sinp, cosp = math.sin(self.pitch), math.cos(self.pitch)
+            hfov = math.tan(FOV*.5)
+            max_w = max(.56, .86 - 65/max(self.width(), 215))
+            horizontal = np.abs(x)/(hfov*aspect*max_w)
+            lo = -z*sinp
+            hi = lo + y*cosp
+            vertical = np.maximum(np.abs(lo),np.abs(hi))/(hfov*.82)
+            depth = z*cosp+y*sinp
+            self.distance = max(13., float(np.max(depth+np.maximum(horizontal, vertical))))
+            # Compensate for the overlaid tool rail without detaching the
+            # map origin or altering the stored island positions.
+            shift = min(.205, 160/max(self.width(), 215))
+            target = right*(midx-self.distance*hfov*aspect*shift) + forward*midz
+            self.target[[0,2]] = target
         self.frame_pending = False
+        self.update()
+
+    def zoom(self, steps):
+        self.distance = min(390.,max(8.,self.distance*math.exp(-steps*.16)))
         self.update()
 
     def camera(self):
@@ -223,7 +249,8 @@ class Lagoon(QOpenGLWidget):
         glDepthMask(GL_TRUE)
         glColorMask(True, True, True, True)
         self.renderer.render(self.phase, eye, self.target, islands, self.host.selected,
-                             self.scales, {}, lagoon=True, night=self.night_factor)
+                             self.scales, {}, lagoon=True, night=self.night_factor,
+                             glass_regions=self.host.glass_regions())
         vp = perspective(FOV, self.renderer.width/self.renderer.height, .1, 850.) @ look_at(eye, self.target, (0,1,0))
         glUseProgram(0)
         self.view_projection = vp
@@ -258,8 +285,7 @@ class Lagoon(QOpenGLWidget):
                     break
 
     def wheelEvent(self, event):
-        self.distance = min(390.,max(8.,self.distance*math.exp(-event.angleDelta().y()/900)))
-        self.update()
+        self.zoom(event.angleDelta().y()/120)
 
 
 class CardOverlay(QWidget):
@@ -283,6 +309,8 @@ class CardOverlay(QWidget):
             body_metrics = QFontMetrics(body_font)
             visible = [n for n in lagoon.host.store.islands if lagoon.matching(n)]
             positions = {}
+            footprints = {}
+            right_x, right_z = math.cos(lagoon.yaw), -math.sin(lagoon.yaw)
             for n in visible:
                 if n.get('kind') == 'catalog':
                     # Offset the card towards the near shore so it does not
@@ -291,13 +319,21 @@ class CardOverlay(QWidget):
                     x_offset, z_offset = math.sin(lagoon.yaw) * reach, math.cos(lagoon.yaw) * reach
                     anchor = (n['x'] + x_offset, .16, n['z'] + z_offset, 1.)
                 else:
-                    anchor = (n['x'], .65, n['z'], 1.)
+                    anchor = (n['x'], .31, n['z'], 1.)
                 clip = vp @ np.array(anchor)
                 if clip[3] <= 0:
                     continue
                 x, y = (clip[0]/clip[3]+1)*w/2, (1-clip[1]/clip[3])*h/2
                 if 0 <= x <= w and 0 <= y <= h:
                     positions[n['id']] = (x, y)
+                    reach = lagoon.scales.get(n['id'], 2.1)
+                    extent = []
+                    for edge in (-1,1):
+                        point=vp@np.array((n['x']+edge*reach*right_x, .2,
+                                           n['z']+edge*reach*right_z, 1.))
+                        if point[3] > 0:
+                            extent.append(point[0]/point[3]*w*.5)
+                    footprints[n['id']] = abs(extent[1]-extent[0]) if len(extent)==2 else 90.
             # Visible tether lines connect subordinate notes to their catalog.
             for n in visible:
                 parent = n.get('parent')
@@ -313,7 +349,8 @@ class CardOverlay(QWidget):
                     p.drawEllipse(QPointF((x1+x2)/2, (y1+y2)/2), 2.5, 2.5)
             visible.sort(key=lambda n: (
                 n['id'] != lagoon.host.selected, n.get('kind') != 'catalog', n['id']))
-            allocated = []
+            allocated = [QRectF(rx*w, ry*h, rw*w, rh*h)
+                         for rx,ry,rw,rh in lagoon.host.glass_regions()]
             drawn = []
             viewport = QRectF(0., 0., w, h)
             for n in visible:
@@ -324,17 +361,19 @@ class CardOverlay(QWidget):
                 if n.get('kind') == 'catalog':
                     title = '★ ' + title
                 folder = n.get('folder') or ''
-                body = snippet(n['content'])
-                if folder:
-                    body = f'[{folder}] ' + body
-                width = min(188, max(116, w*.19))
+                footprint = footprints[n['id']]
+                title_width = QFontMetrics(title_font).horizontalAdvance(title)
+                width = min(198., max(135., .91*footprint, title_width+23.))
+                text_width = int(width-22)
+                remaining = snippet(n['content']).split()
                 lines = []
-                remaining = body.split()
                 while remaining and len(lines) < 2:
-                    line = remaining.pop(0)
-                    while remaining and body_metrics.horizontalAdvance(line+' '+remaining[0]) <= width-21:
-                        line += ' '+remaining.pop(0)
-                    lines.append(body_metrics.elidedText(line+('…' if remaining and len(lines)==1 else ''), Qt.TextElideMode.ElideRight, int(width-21)))
+                    current = remaining.pop(0)
+                    while remaining and body_metrics.horizontalAdvance(current+' '+remaining[0]) <= text_width:
+                        current += ' '+remaining.pop(0)
+                    if remaining and len(lines) == 1:
+                        current += '…'
+                    lines.append(body_metrics.elidedText(current,Qt.TextElideMode.ElideRight,text_width))
                 height = 30 + 15*len(lines)
                 desired = QRectF(x-width/2, y-height*.52, width, height)
                 box = place_card(viewport, desired, allocated)
@@ -347,7 +386,7 @@ class CardOverlay(QWidget):
 
             # Small leaders differentiate displaced labels from real island
             # tethers. Paint them first so overlapping lines cannot cross text.
-            for note, _folder, _title, _lines, box, anchor in drawn:
+            for _note, _folder, _title, _lines, box, anchor in drawn:
                 if box.adjusted(-10.,-10.,10.,10.).contains(anchor):
                     continue
                 lead = QColor('#b9e8ef' if lagoon.night else '#ebffff')
@@ -359,7 +398,7 @@ class CardOverlay(QWidget):
 
             for n, folder, title, lines, box, _anchor in drawn:
                 width = box.width()
-                for expansion, alpha in ((7, 13), (4, 22), (1, 40)):
+                for expansion, alpha in ((3, 13), (1, 40)):
                     shadow = box.adjusted(-expansion, -expansion, expansion, expansion).translated(0, 4)
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(QColor(9,43,65,alpha))
@@ -369,12 +408,20 @@ class CardOverlay(QWidget):
                     lagoon.night, is_catalog, n['id'] == lagoon.host.selected)
                 fill = QLinearGradient(box.topLeft(), box.bottomLeft())
                 fill.setColorAt(0, QColor(upper))
-                fill.setColorAt(.46, QColor(upper))
-                fill.setColorAt(.52, QColor(lower))
-                fill.setColorAt(1, QColor(lower))
+                if not lagoon.night:
+                    fade = QColor(upper)
+                    fade.setAlpha(194)
+                    fill.setColorAt(0, fade)
+                    fade = QColor(lower)
+                    fade.setAlpha(169)
+                    fill.setColorAt(1, fade)
+                else:
+                    fill.setColorAt(.46, QColor(upper))
+                    fill.setColorAt(.52, QColor(lower))
+                    fill.setColorAt(1, QColor(lower))
                 p.setBrush(fill)
                 p.setPen(QPen(QColor(border), 1.35))
-                p.drawRoundedRect(box, 12, 12)
+                p.drawRoundedRect(box, 10, 10)
                 # Rim highlight and archipelago colour remain distinct.
                 p.setPen(QPen(QColor(255,255,255,76), .65))
                 p.drawLine(QPointF(box.x()+12,box.y()+2), QPointF(box.right()-13,box.y()+2))
@@ -860,6 +907,16 @@ class NotePane(QFrame):
         self.host.show_map()
 
 
+class LagoonShell(QWidget):
+    def __init__(self, owner):
+        super().__init__(objectName='shell')
+        self.owner = owner
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.owner.position_panels()
+
+
 class Window(QMainWindow):
     def __init__(self, store, display_settings=None):
         super().__init__()
@@ -870,114 +927,124 @@ class Window(QMainWindow):
         self.editor = None
         self.setWindowTitle('Ocean Notes')
         self.resize(1240, 760)
-        self.setMinimumSize(815, 610)
-        root = QWidget(objectName='shell')
-        self.setCentralWidget(root)
-        columns = QHBoxLayout(root)
-        columns.setContentsMargins(13, 13, 13, 13)
-        columns.setSpacing(12)
+        self.setMinimumSize(780, 560)
+        self.shell = LagoonShell(self)
+        self.setCentralWidget(self.shell)
+        scene_layout = QVBoxLayout(self.shell)
+        scene_layout.setContentsMargins(0,0,0,0)
+        self.stack = QStackedWidget()
+        self.lagoon = Lagoon(self)
+        self.stack.addWidget(self.lagoon)
+        scene_layout.addWidget(self.stack,1)
 
-        side = QFrame(objectName='sidebar')
-        side.setFixedWidth(205)
-        rail = QVBoxLayout(side)
-        rail.setContentsMargins(11, 12, 11, 11)
-        rail.setSpacing(7)
-        brand = QFrame(objectName='brand')
-        mast = QHBoxLayout(brand)
-        mast.setContentsMargins(6, 8, 6, 8)
-        mast.setSpacing(4)
-        mast.addWidget(LagoonOrb())
-        title = QVBoxLayout()
-        title.setSpacing(1)
-        name = label('Ocean Notes')
-        name.setFont(QFont('Noto Sans', 14, QFont.Weight.Bold))
-        title.addWidget(name)
-        title.addWidget(label('АТЛАС ЗАМЕТОК', 'section'))
-        mast.addLayout(title, 1)
-        rail.addWidget(brand)
-        rail.addSpacing(7)
-        rail.addWidget(label('НАВИГАЦИЯ', 'section'))
-        self.home = button('◈   Карта островов', self.all_islands, rail=True,
-                           tooltip='Карта всех островов и сброс фильтра')
-        self.home.setCheckable(True)
-        self.home.setChecked(True)
-        rail.addWidget(self.home)
-        rail.addWidget(button('+   Архипелаг', self.create_folder, rail=True,
-                              tooltip='Создать архипелаг для заметок'))
-        rail.addWidget(button('▦   Упорядочить', self.arrange_islands, rail=True,
-                              tooltip='Разместить острова группами по архипелагам'))
-        rail.addSpacing(7)
-        rail.addWidget(label('АТМОСФЕРА', 'section'))
-        self.night_switch = button('☾   Ночь', self.toggle_night, rail=True)
-        self.night_switch.setCheckable(True)
-        self.night_switch.setAccessibleName('Ночной режим лагуны')
-        self.night_switch.setToolTip('Сменить день и ночь на карте и в редакторе')
-        rail.addWidget(self.night_switch)
-        self.motion = button('Ⅱ   Пауза волн', self.pause, rail=True,
-                             tooltip='Остановить или запустить анимацию воды')
-        self.motion.setCheckable(True)
-        rail.addWidget(self.motion)
-        rail.addStretch(1)
-
-        status_card = QFrame(objectName='statusCard')
-        status_box = QVBoxLayout(status_card)
-        status_box.setContentsMargins(9, 7, 9, 7)
-        status_box.setSpacing(2)
-        self.scene_mode = label('ДНЕВНАЯ ЛАГУНА', 'section')
-        status_box.addWidget(self.scene_mode)
-        self.status = label('', 'muted')
-        self.status.setWordWrap(True)
-        self.status.setMinimumHeight(29)
-        status_box.addWidget(self.status)
-        rail.addWidget(status_card)
-        rail.addWidget(button('?   Управление', self.help, rail=True, tooltip='F1'))
-        columns.addWidget(side)
-
-        right = QWidget()
-        content = QVBoxLayout(right)
-        content.setContentsMargins(0, 0, 0, 0)
-        content.setSpacing(9)
-        self.map_tools = QFrame(objectName='toolbar')
+        self.map_tools = GlassPanel('top', self.shell)
         row = QHBoxLayout(self.map_tools)
-        row.setContentsMargins(13, 9, 13, 9)
-        row.setSpacing(8)
+        row.setContentsMargins(15,9,15,9)
+        row.setSpacing(9)
+        row.addWidget(LagoonOrb())
+        title = label('Ocean Notes', 'glossHeading')
+        title.setFont(QFont('Noto Sans', 16, QFont.Weight.Bold))
+        row.addWidget(title)
+        row.addStretch(1)
         self.search = QLineEdit(objectName='search', placeholderText='Найти заметку…',
                                 clearButtonEnabled=True)
+        self.search.setMaximumWidth(360)
         self.search.setAccessibleName('Поиск по островам')
         self.search.setToolTip('Поиск в названии и тексте (Ctrl+F)')
         self.search.textChanged.connect(self.filter)
         row.addWidget(self.search, 1)
-        self.folder_filter = GlassCombo()
-        self.folder_filter.setMinimumContentsLength(14)
-        self.folder_filter.setMaximumWidth(228)
+        self.night_switch = GlassAction('Ночь', self.toggle_night, glyph='night', icon_only=True)
+        self.night_switch.setCheckable(True)
+        self.night_switch.setAccessibleName('Ночной режим лагуны')
+        self.night_switch.setToolTip('Сменить день и ночь на карте и в редакторе')
+        row.addWidget(self.night_switch)
+        self.motion = GlassAction('Пауза волн', self.pause, glyph='waves', icon_only=True)
+        self.motion.setCheckable(True)
+        row.addWidget(self.motion)
+
+        self.tools_rail = GlassPanel('rail', self.shell)
+        rail = QVBoxLayout(self.tools_rail)
+        rail.setContentsMargins(13,15,13,16)
+        rail.setSpacing(8)
+        self.scene_mode = label('ДНЕВНАЯ ЛАГУНА', 'glossHeading')
+        rail.addWidget(self.scene_mode)
+        self.home = GlassAction('Все острова', self.all_islands, glyph='map')
+        self.home.setCheckable(True)
+        self.home.setChecked(True)
+        rail.addWidget(self.home)
+        rail.addWidget(GlassAction('Архипелаг', self.create_folder, glyph='plus'))
+        rail.addWidget(GlassAction('Упорядочить', self.arrange_islands, glyph='frame'))
+        rail.addStretch(1)
+        self.status = label('', 'glossHeading')
+        self.status.setWordWrap(True)
+        self.status.setMinimumHeight(28)
+        rail.addWidget(self.status)
+        rail.addWidget(GlassAction('Управление', self.help, glyph='help'))
+
+        self.dock = GlassPanel('dock', self.shell)
+        dock = QHBoxLayout(self.dock)
+        dock.setContentsMargins(13,9,13,10)
+        dock.setSpacing(7)
+        self.new_note_button = GlassAction('Новый остров', self.create_note, glyph='note', strong=True)
+        self.new_note_button.setToolTip('Новый остров (Ctrl+N)')
+        self.new_note_button.setMinimumWidth(128)
+        dock.addWidget(self.new_note_button)
+        self.folder_filter = GlassCombo(objectName='lagoonFilter')
+        self.folder_filter.setMinimumContentsLength(12)
         self.folder_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.folder_filter.setAccessibleName('Фильтр по архипелагам')
         self.folder_filter.setToolTip('Показать заметки выбранного архипелага')
         self.folder_filter.currentIndexChanged.connect(self.filter_folder)
-        row.addWidget(self.folder_filter)
-        self.new_note_button = button('+  Новый остров', self.create_note, role='primary', tooltip='Ctrl+N')
-        row.addWidget(self.new_note_button)
-        content.addWidget(self.map_tools)
-        scene = QFrame(objectName='sceneFrame')
-        scene_layout = QVBoxLayout(scene)
-        scene_layout.setContentsMargins(5, 5, 5, 5)
-        self.stack = QStackedWidget()
-        self.lagoon = Lagoon(self)
-        self.stack.addWidget(self.lagoon)
-        scene_layout.addWidget(self.stack, 1)
-        content.addWidget(scene, 1)
-        columns.addWidget(right, 1)
-
+        dock.addWidget(self.folder_filter,1)
+        self.reframe_button = GlassAction('Вписать острова', self.lagoon.frame, glyph='frame', icon_only=True)
+        self.zoom_out = GlassAction('Уменьшить', lambda: self.lagoon.zoom(-1), glyph='minus', icon_only=True)
+        self.zoom_in = GlassAction('Увеличить', lambda: self.lagoon.zoom(1), glyph='plus', icon_only=True)
+        dock.addWidget(self.reframe_button)
+        dock.addWidget(self.zoom_out)
+        dock.addWidget(self.zoom_in)
+        self.panels = (self.map_tools,self.tools_rail,self.dock)
+        self.position_panels()
         night = self.display_settings.value('lagoon/night', False, type=bool)
         self.night_switch.setChecked(night)
         self.lagoon.set_night(night, immediate=True)
         self.apply_chrome(night)
         QShortcut(QKeySequence('Ctrl+N'), self, activated=self.create_note)
         QShortcut(QKeySequence('Ctrl+F'), self, activated=self.find)
+        QShortcut(QKeySequence('Ctrl+Shift+L'), self, activated=lambda: self.toggle_night(not self.lagoon.night))
         QShortcut(QKeySequence('F1'), self, activated=self.help)
         self.search.returnPressed.connect(self.open_match)
         self.refresh_folder_filter()
         self.filter('')
+
+    def position_panels(self):
+        if not hasattr(self,'panels'):
+            return
+        w,h=self.shell.width(),self.shell.height()
+        self.map_tools.setGeometry(10,9,max(1,w-20),62)
+        self.tools_rail.setGeometry(10,80,181,min(302,max(236,h-165)))
+        dock_width=min(467,max(370,w-240))
+        self.dock.setGeometry((w-dock_width)//2,max(80,h-73),dock_width,62)
+        for panel in self.panels:
+            panel.raise_()
+
+    def glass_regions(self):
+        if self.editor is not None or not hasattr(self,'panels'):
+            return ()
+        w,h=max(1,self.lagoon.width()),max(1,self.lagoon.height())
+        result=[]
+        for panel in self.panels:
+            if panel.isHidden():
+                continue
+            r=panel.window_rect()
+            point=self.lagoon.mapFrom(self.shell,panel.pos()+r.topLeft())
+            result.append((point.x()/w,point.y()/h,r.width()/w,r.height()/h))
+        return tuple(result)
+
+    def set_map_chrome(self, visible):
+        for panel in self.panels:
+            panel.setVisible(visible)
+            if visible:
+                panel.raise_()
 
     def refresh_folder_filter(self):
         current = self.folder_filter.currentData()
@@ -992,6 +1059,7 @@ class Window(QMainWindow):
 
     def filter_folder(self, _index=0):
         self.lagoon.folder_filter = self.folder_filter.currentData()
+        self.lagoon.frame()
         self.filter(self.search.text())
 
     def filter(self, text):
@@ -1028,12 +1096,16 @@ class Window(QMainWindow):
     def pause(self):
         self.lagoon.paused = not self.lagoon.paused
         self.motion.setChecked(self.lagoon.paused)
-        self.motion.setText('▷   Запустить волны' if self.lagoon.paused else 'Ⅱ   Пауза волн')
+        self.motion.setText('Запустить волны' if self.lagoon.paused else 'Пауза волн')
+        self.motion.setToolTip(self.motion.text())
 
     def apply_chrome(self, night):
         self.setPalette(palette(night))
-        self.setStyleSheet(stylesheet(night))
-        self.night_switch.setText('☀   День' if night else '☾   Ночь')
+        self.setStyleSheet(liquid_styles(night))
+        for panel in self.panels:
+            panel.set_night(night)
+        self.night_switch.glyph = 'sun' if night else 'night'
+        self.night_switch.setText('День' if night else 'Ночь')
         self.scene_mode.setText('НОЧНАЯ ЛАГУНА' if night else 'ДНЕВНАЯ ЛАГУНА')
         if self.editor is not None and self.editor.pages.currentWidget() is self.editor.reading:
             scroll = self.editor.reading.verticalScrollBar()
@@ -1121,13 +1193,13 @@ class Window(QMainWindow):
         self.editor = NotePane(self,note)
         self.stack.addWidget(self.editor)
         self.stack.setCurrentWidget(self.editor)
-        self.map_tools.hide()
+        self.set_map_chrome(False)
         self.home.setChecked(False)
         self.editor.title.setFocus()
 
     def show_map(self):
         self.stack.setCurrentWidget(self.lagoon)
-        self.map_tools.show()
+        self.set_map_chrome(True)
         if self.editor:
             self.stack.removeWidget(self.editor)
             self.editor.deleteLater()
@@ -1147,30 +1219,21 @@ class Window(QMainWindow):
 
 
 def seed(store):
-    work = store.create_folder('Работа', structure='tower')
-    home = store.create_folder('Дом', structure='izba')
-    catalog = store.folder_catalog(work)
-    if catalog:
-        store.update(catalog['id'], title='Главный остров «Работа»',
-                     content='Главный остров архипелага «Работа».')
-    store.add(title='Идеи для проекта',
-              content='Эскизы, палитра и первые наброски',
-              folder=work, parent=catalog['id'] if catalog else '', x=8, z=0)
-    store.add(title='Задачи на неделю',
-              content='- Созвон\n- Ревью\n- Дизайн',
-              folder=work, parent=catalog['id'] if catalog else '', x=0, z=8)
-    home_catalog = store.folder_catalog(home)
-    if home_catalog:
-        store.update(home_catalog['id'], title='Главный остров «Дом»',
-                     content='Молоко, фрукты, кофе')
-    store.add(title='Путешествие',
-              content='Маршрут, билеты и отель у пляжа',
-              folder=home, parent=home_catalog['id'] if home_catalog else '', x=8, z=0)
-    store.add(title='Добро пожаловать',
-              content='Это океан ваших заметок.\n\nКаждая директория — архипелаг '
-                      'со своим цветом песка. Клик по карточке открывает заметку.',
-              x=-18, z=-12)
-    archipelago_layout.arrange(store)
+    """Populate only a new store with a compact, immediately readable map."""
+    folder = store.create_folder('Прибрежная мастерская', structure='lenin')
+    hub = store.folder_catalog(folder)
+    store.update(hub['id'], title='Мастерская у моря',
+                 content='Наброски, маршруты и идеи, которые стоит взять с собой.')
+    store.add(title='Идеи для путешествия',
+              content='Найти бухту без толпы. Взять маску, ласты и блокнот.', x=-11., z=-6.1,
+              folder=folder, parent=hub['id'])
+    store.add(title='Проект «Остров»',
+              content='Тёплый песок, прозрачная вода и немного тишины.', x=9., z=-4.5,
+              folder=folder, parent=hub['id'])
+    store.add(title='Ежедневный фокус',
+              content='Сделать прототип и оставить время для прогулки.', x=-9., z=6.9)
+    store.add(title='Список покупок',
+              content='Свежий кофе, маленький блокнот и персики на пляж.', x=8.7, z=7.6)
 
 
 def main():

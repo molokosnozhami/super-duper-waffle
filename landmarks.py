@@ -274,6 +274,55 @@ def _skyscraper(m, extra):
     m.column(0,0,[(1.063,.026,.026),(1.205,.008,.008)],STONE,12)
 
 
+def _portrait(model, metal, shadow):
+    """Fit a neutral anatomical head to the bronze figure without texture maps."""
+    from pathlib import Path
+
+    path = Path(__file__).with_name('assets') / 'portrait-base.obj'
+    if not path.is_file():
+        return False
+    points, faces = [], []
+    for line in path.read_text(encoding='utf-8').splitlines():
+        kind, *values = line.split()
+        if kind == 'v':
+            points.append(tuple(map(float, values)))
+        elif kind == 'f':
+            faces.append(tuple(int(index)-1 for index in values))
+    v = np.array(points)
+    f = np.array(faces)
+    x,y,z = v.T.copy()
+    # Broad forehead, strong cheekbones, mature narrowing at the jaw.
+    face = np.clip((z-.60)/.65,0.,1.)
+    upper = np.exp(-((y-7.86)/.40)**2)
+    cheeks = np.exp(-((y-7.07)/.25)**2)
+    jaw = np.exp(-((y-6.77)/.22)**2)
+    v[:,0] = .011 + x*(.050+.006*upper+.003*cheeks-.004*jaw)
+    v[:,1] = .958 + (y-6.18)*.070 - .006*jaw*face
+    v[:,2] = -.022 + (z-.62)*.051 + face*(.004*cheeks-.002*jaw)
+    t = v[f]
+    nc = np.cross(t[:,1]-t[:,0],t[:,2]-t[:,0])
+    good = np.linalg.norm(nc,axis=1)>1.e-10
+    f,nc=f[good],nc[good]
+    n = np.zeros_like(v)
+    for k in range(3):
+        np.add.at(n,f[:,k],nc)
+    n /= np.maximum(np.linalg.norm(n,axis=1)[:,None],1.e-10)
+    tri_normals = n[f].copy()
+    turns = np.sum(tri_normals*nc[:,None],axis=2) <= 0
+    tri_normals[turns] = np.broadcast_to(
+        (nc / np.linalg.norm(nc,axis=1)[:,None])[:,None], tri_normals.shape)[turns]
+    cx,cy,cz = np.mean(np.column_stack((x,y,z))[f],axis=1).T
+    # Sculptural shadow only: avoid a flat painted-on beard texture.
+    cheek_zone = (cz > 1.26) & (np.abs(cx)<.253)
+    goatee = cheek_zone & (cy < 6.81) & (cy > 6.51) & (np.abs(cx)<.20)
+    moustache = cheek_zone & (cy > 6.815) & (cy < 6.99)
+    colors = np.where((goatee|moustache)[:,None], shadow, metal)
+    model.v.extend(v[f].reshape(-1,3))
+    model.n.extend(tri_normals.reshape(-1,3))
+    model.c.extend(np.repeat(colors,3,axis=0))
+    return True
+
+
 def _monument(m, extra):
     """Original full-length bronzed Lenin monument on a granite plinth."""
     pedestal=(.48,.46,.43)
@@ -436,51 +485,14 @@ def _monument(m, extra):
     # The face is modeled in its own coordinate frame; rotating both
     # positions and normals turns the whole sculpted portrait as a unit.
     begin = len(m.v)
-
-    def portrait_surface(point, angle):
-        x,y,z = point
-        x -= .011
-        # Carved features in the continuous front surface: the orbital
-        # sockets recede under the brow, cheekbones give way at the
-        # nasolabial folds, and the nose tapers into the bridge.
-        facing = max(0., sin(angle))**4
-        def detail(cx,cy,dx,dy):
-            return np.exp(-(((x-cx)/dx)**2+((y-cy)/dy)**2))
-        front = 0.
-        for side in (-1,1):
-            front -= .0080*detail(side*.021,1.051,.012,.007)
-            front += .0064*detail(side*.021,1.060,.014,.006)
-            front += .0082*detail(side*.027,1.038,.016,.010)
-            front -= .0034*detail(side*(.017+max(0.,y-1.026)*.42),1.032,.0047,.015)
-            front += .0042*detail(side*.008,1.036,.005,.0046)
-        front += .017*detail(.001,1.044,.0105,.012)
-        front += .010*detail(.000,1.053,.008,.015)
-        front -= .0051*detail(.0,1.025,.016,.0024)
-        front += .0040*detail(.0,1.028,.017,.0021)
-        front += .0032*detail(.0,1.019,.013,.004)
-        front += .0033*detail(.0,1.009,.013,.006)
-        return point + np.array([0.,0.,front*facing])
-
-    head = [
-        (.009,.957,-.030,.032,.035),(.010,.984,-.026,.028,.031),
-        (.011,.999,-.017,.026,.034),(.011,1.016,-.020,.035,.043),
-        (.011,1.037,-.021,.044,.046),(.011,1.053,-.023,.040,.045),
-        (.011,1.068,-.025,.044,.043),(.011,1.084,-.027,.047,.044),
-        (.011,1.099,-.029,.041,.038),(.011,1.111,-.030,.026,.025),
-        (.011,1.119,-.031,.006,.008),
-    ]
-    dense=[]
-    for lo,hi in zip(head,head[1:]):
-        dense.extend(tuple((1-f)*a+f*b for a,b in zip(lo,hi)) for f in (0.,.20,.40,.60,.80))
-    m.loft([*dense,head[-1]],bronze,64,sculpt=portrait_surface)
-    for side in (-1,1):
-        m.ellipsoid((.011+side*.041,1.041,-.015),(.008,.015,.008),bronze)
-        m.ellipsoid((.011+side*.046,1.042,-.011),(.003,.007,.0038),relief)
-        # Recessed pigment line at temples stands in for short hair.
-        m.limb((.011+side*.043,1.058,-.017),(.011+side*.041,1.076,-.025),
-               .0025,.0029,relief)
-    m.ellipsoid((.011,1.013,.024),(.014,.013,.009),relief)
-    m.ellipsoid((.011,1.004,.022),(.008,.010,.008),relief)
+    if not _portrait(m, bronze, relief):
+        # Keep the application relocatable without its optional art asset.
+        m.loft([
+            (.009,.957,-.030,.032,.035),(.010,.984,-.026,.028,.031),
+            (.011,1.016,-.020,.035,.043),(.011,1.037,-.021,.044,.046),
+            (.011,1.068,-.025,.044,.043),(.011,1.084,-.027,.047,.044),
+            (.011,1.111,-.030,.026,.025),(.011,1.119,-.031,.006,.008),
+        ],bronze,32)
     pivot=np.array([.011,1.007,-.025])
     t=np.radians(34)
     turn=np.array([[cos(t),0,sin(t)],[0,1,0],[-sin(t),0,cos(t)]])

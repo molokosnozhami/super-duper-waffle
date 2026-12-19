@@ -49,3 +49,12 @@ class LandmarkTests(unittest.TestCase):
         self.assertLess(figure[:, 0].max(), .20)
         self.assertTrue(.43 < figure[:, 1].min() < .45)
         self.assertTrue(1.09 < figure[:, 1].max() < 1.16)
+
+    def test_bundled_cc0_portrait_produces_a_detailed_finite_head(self):
+        import numpy as np
+        from landmarks import Model, SCULPTURE_SWATCHES, _portrait
+        model = Model()
+        self.assertTrue(_portrait(model, SCULPTURE_SWATCHES[0], SCULPTURE_SWATCHES[2]))
+        self.assertGreater(len(model.v), 10_000)
+        self.assertTrue(np.all(np.isfinite(model.v)))
+        np.testing.assert_allclose(np.linalg.norm(model.n, axis=1), 1., atol=1e-6)

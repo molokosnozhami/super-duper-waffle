@@ -99,11 +99,19 @@ VERT_SEA = b"""
 layout(location=0) in vec2 aXZ;
 uniform mat4 uViewProj;
 uniform vec2 uCenter;
+uniform int uReefCount;
+uniform vec3 uReefs[16];
 out vec3 vWorld;
 """ + WAVES + b"""
 void main() {
     vec2 p = aXZ + uCenter;
-    vWorld = vec3(p.x, surface(p).x, p.y);
+    // Off the deep sea, the same swell runs into a very shallow bank.
+    // Keep beach geometry visible instead of swallowing it in tall waves.
+    float bank=70.;
+    for (int i=0;i<uReefCount;++i)
+        bank=min(bank,length(p-uReefs[i].xy)-uReefs[i].z);
+    float swell=mix(.17,.79,smoothstep(.15,3.8,bank));
+    vWorld = vec3(p.x, surface(p).x*swell, p.y);
     gl_Position = uViewProj * vec4(vWorld,1.);
 }
 """
@@ -113,78 +121,170 @@ in vec3 vWorld;
 out vec4 fragColor;
 uniform vec3 uCamPos;
 uniform int uReefCount;
-uniform bool uLagoon;
 uniform vec3 uReefs[16];
+uniform sampler2D uReefColor;
+uniform sampler2D uReefDepth;
+uniform vec2 uResolution;
+uniform mat4 uInvViewProj;
 """ + WAVES + SKY + b"""
+float rippleHash(vec2 q) {
+    vec3 p = fract(vec3(q.xyx)*.1031);
+    p += dot(p,p.yzx+33.33);
+    return fract((p.x+p.y)*p.z);
+}
+// Value noise and its smooth analytic derivatives; wavelengths fade at
+// subpixel scale instead of making the distant sea into a checkerboard.
+vec3 ripple(vec2 p) {
+    vec2 i = floor(p), f=fract(p);
+    vec2 w=f*f*(3.-2.*f), dw=6.*f*(1.-f);
+    float a=rippleHash(i), b=rippleHash(i+vec2(1,0));
+    float c=rippleHash(i+vec2(0,1)), d=rippleHash(i+vec2(1,1));
+    float k=a-b-c+d;
+    return vec3(a+(b-a)*w.x+(c-a)*w.y+k*w.x*w.y,
+                dw.x*(b-a+k*w.y), dw.y*(c-a+k*w.x));
+}
+float resolve(vec2 uv) { return 1.-smoothstep(.20,1.08,length(fwidth(uv))); }
+vec3 unproject(vec2 uv, float depth) {
+    vec4 p=uInvViewProj*vec4(uv*2.-1.,depth*2.-1.,1.);
+    return p.xyz/p.w;
+}
 void main() {
     vec2 p = vWorld.xz;
     vec3 view = normalize(uCamPos-vWorld);
-    float distanceToEye = length(uCamPos-vWorld);
-    vec3 s = surface(p);
-    float fine = 1.-smoothstep(25.,100.,distanceToEye);
-    vec2 ripples = vec2(sin(dot(p,vec2(5.,7.))-uTime*3.),
-                        sin(dot(p,vec2(-8.,3.))-uTime*2.3));
-    // Distant wave slopes converge toward the mean to avoid moire at the horizon.
-    float slope = .21+.79*sqrt(fine);
-    vec3 n = normalize(vec3(-slope*s.y-.065*fine*ripples.x,1.,
-                           -slope*s.z-.065*fine*ripples.y));
-    float edge = 80.;
-    for (int i=0; i<uReefCount; ++i) {
-        vec2 d = p-uReefs[i].xy;
-        float r = uReefs[i].z;
-        float angle = atan(d.y,d.x);
-        float shore = uLagoon ? 1.+.12*sin(3.*angle)+.07*cos(5.*angle) : 1.;
-        edge = min(edge, length(d)-r*shore);
+    float dist=length(uCamPos-vWorld);
+    vec3 s=surface(p);
+    vec2 broad=p*.37+vec2(-.028,.046)*uTime;
+    vec2 current=vec2(ripple(broad).x,ripple(broad+11.7).x);
+    mat2 R=mat2(.78,-.63,.63,.78);
+    vec2 q=R*p*vec2(.8,2.1)+current*.83+uTime*vec2(-.32,.42);
+    vec2 m=R*p*vec2(2.4,4.2)-current*1.72+uTime*vec2(.61,-.50);
+    vec3 waveA=ripple(q), waveB=ripple(m);
+    vec2 tilt=s.yz*(.10+.76*(1.-smoothstep(20.,95.,dist)))
+             + transpose(R)*(.33*waveA.yz*resolve(q)+.13*waveB.yz*resolve(m));
+    vec3 n=normalize(vec3(-tilt.x,1.,-tilt.y));
+    float bank=70., bankRadius=1.;
+    for (int i=0;i<uReefCount;++i) {
+        vec2 d=p-uReefs[i].xy;
+        float r=uReefs[i].z;
+        // Exact irregular shores come from the depth refraction pass;
+        // this broad falloff colors water between neighboring islands.
+        float next=length(d)-r;
+        if (next<bank) {bank=next;bankRadius=r;}
     }
-    float depth = uLagoon ? mix(.28,4.1,smoothstep(-.1,8.,edge))
-                          : mix(.24,8.5,smoothstep(-.1,7.,edge));
-    vec3 ray = refract(-view,n,1./1.333);
-    float path = depth/max(-ray.y,.17);
-    vec2 bed = p+ray.xz*path;
-    vec2 caustic = sin(bed*2.7+sin(bed.yx*2.1+uTime*.95));
-    float lace = pow(1.-abs(caustic.x+caustic.y)*.5,7.);
-    vec3 sand = vec3(.69,.83,.66)+.16*lace*fine;
-    if (uLagoon) {
-        vec2 flow = bed*.72 + .3*sin(bed.yx*.74+uTime*.43);
-        vec2 cell = sin(flow*2.1 + sin(flow.yx*1.8-uTime*.36));
-        float veins = pow(clamp(1.-abs(cell.x+cell.y),0.,1.),9.);
-        sand = vec3(.62,.77,.60) + veins*vec3(.17,.21,.13)*fine;
-    }
-    vec3 deep = uLagoon ? vec3(.045,.50,.68) : vec3(.027,.40,.48);
-    vec3 water = mix(deep,sand,exp(-path*vec3(.44,.22,.16)));
-    float fresnel = .025+.975*pow(1.-clamp(dot(n,view),0.,1.),5.);
-    vec3 reflection = reflect(-view,n);
-    water = mix(water,sky(reflection, false),fresnel*.80);
-    float glint = max(dot(n,normalize(view+uSunDir)),0.);
-    if (uLagoon) {
-        vec2 cell = floor(p*1.38);
-        float noise = fract(sin(dot(cell,vec2(127.1,311.7)))*43758.5453);
-        vec2 uv = abs(fract(p*1.38)-.5);
-        float star = exp(-19.*length(uv)) + .43*exp(-55.*min(uv.x,uv.y)-8.*max(uv.x,uv.y));
-        float flash = pow(.5+.5*sin(uTime*2.2+noise*45.),9.);
-        water += vec3(.89,1.,1.)*(step(.94,noise)*star*flash*.85*fine+.075*pow(glint,68.));
-    } else {
-        water += vec3(1.,.85,.59) * (1.25*pow(glint,480.)+.18*pow(glint,36.));
-    }
-    float foam = (1.-smoothstep(.03,.29,abs(edge+.11*sin(p.x*8.+p.y*5.-uTime*1.9))))*.52;
-    foam += smoothstep(.245,.32,s.x)*.19*(1.-smoothstep(24.,85.,distanceToEye));
-    vec3 dayFoam = vec3(.91,.99,.93);
-    water = mix(water,dayFoam,foam*(uLagoon ? .84 : fine));
+    float shelf=1.-smoothstep(-.30,4.5,bank);
+    float refractStrength=(.65+1.6*shelf)/max(dist,2.);
+    vec2 uv=gl_FragCoord.xy/uResolution;
+    vec2 bend=vec2(dot(tilt,vec2(.83,.55)),dot(tilt,vec2(-.55,.83)));
+    vec2 twist=clamp(bend*refractStrength*.022,vec2(-.010),vec2(.010));
+    vec2 warped=clamp(uv+twist,vec2(.0),vec2(1.));
+    float zr=texture(uReefDepth,warped).r;
+    float zs=texture(uReefDepth,uv).r;
+    vec3 bed=unproject(warped,zr);
+    vec3 shore=zs<.99999 ? unproject(uv,zs) : vec3(p.x,-2.,p.y);
+    bool reef=zr<.99999 && bed.y<vWorld.y+.018;
+    float actualDepth=max(vWorld.y-shore.y,0.);
+    float clarity=(1.-smoothstep(.08,1.85,actualDepth))*step(zs,.99999);
 
-    vec3 nightDeep = vec3(.016,.070,.133);
-    vec3 nightShelf = vec3(.075,.195,.242) + .022*lace*fine;
-    vec3 nightWater = mix(nightDeep,nightShelf,exp(-path*vec3(.5,.32,.22)));
-    vec3 reflectedNight = sky(reflection, false);
-    // uNight is also the transition weight; tint the reflection during early twilight.
-    nightWater = mix(nightWater, min(reflectedNight,vec3(.28,.38,.54)),fresnel*.77);
-    float lunar = max(dot(n,normalize(view+uMoonDir)),0.);
-    nightWater += vec3(.47,.67,1.)*(1.15*pow(lunar,195.)+.17*pow(lunar,34.));
-    nightWater = mix(nightWater,vec3(.36,.58,.68),foam*.53*fine);
-    water = mix(water,nightWater,uNight);
-    water = mix(water,sky(-view, false),1.-exp(-distanceToEye*(uLagoon ? .00085 : .0055)));
-    fragColor = vec4(water,1.);
+    vec2 seabed=reef ? bed.xz : p+.30*tilt;
+    vec2 cells=seabed*2.7+vec2(.23,-.19)*uTime;
+    float cellA=ripple(cells+vec2(.0,1.1)).x;
+    float cellB=ripple(R*cells*.77+27.).x;
+    float lace=pow(1.-abs(cellA-cellB),19.)*resolve(cells);
+    float swirls=ripple(p*.45+current*1.3).x;
+    float streaks=ripple(R*p*.17-current).x;
+    float bathymetry=clamp(shelf*(.70+.30*swirls)+.14*streaks,0.,1.);
+    vec3 deep=mix(vec3(.021,.30,.49),vec3(.025,.46,.61),.65*swirls+.35*streaks);
+    vec3 teal=mix(vec3(.012,.63,.68),vec3(.11,.74,.72),swirls);
+    vec3 water=mix(deep,teal,bathymetry);
+    // Broad broken coral banks between the islands; selected by layered
+    // noise, not by a repeating icon texture or a fixed island image.
+    vec2 patch=p*.39+current*1.67;
+    float colony=ripple(patch).x*.68+ripple(R*patch*2.7+17.).x*.32;
+    float shoal=smoothstep(.57,.80,colony)*smoothstep(.15,.80,bathymetry)
+                *(1.-smoothstep(25.,70.,dist));
+    water=mix(water,vec3(.11,.40,.42)+vec3(.10,.18,.13)*cellA,shoal*.68);
+    if (reef) {
+        float path=max(.04,vWorld.y-bed.y)/max(view.y,.32);
+        vec3 ground=texture(uReefColor,warped).rgb;
+        vec3 transmit=exp(-path*vec3(3.35,1.24,1.02));
+        vec3 seen=ground*mix(vec3(.70,1.02,1.06),vec3(.30,.91,.89),smoothstep(.10,.74,path));
+        seen += vec3(.22,.40,.34)*lace*(1.-smoothstep(.05,1.4,path));
+        float reefFade=1.-smoothstep(.07,.30,bank/max(bankRadius,.1));
+        water=mix(water,seen,transmit*reefFade);
+    } else {
+        float seabank=smoothstep(.86,1.,bathymetry)*shelf;
+        water += vec3(.14,.20,.14)*seabank*(.61+.44*lace);
+    }
+    float facing=clamp(dot(n,view),0.,1.);
+    float fresnel=.022+.978*pow(1.-facing,5.);
+    vec3 reflection=reflect(-view,n);
+    vec3 skyColor=sky(reflection,false);
+    water=mix(water,skyColor,.77*fresnel);
+    float sun=max(dot(n,normalize(view+uSunDir)),0.);
+    float glare=smoothstep(.13,.74,swirls)*.46+.47;
+    float glitter=clamp(pow(sun,325.)*.88+pow(sun,81.)*.14,0.,1.35);
+    water+=vec3(.84,.96,1.)*glitter*glare*(.52+.48*max(facing,.35));
+    water+=vec3(.018,.056,.072)*waveB.x*resolve(m);
+
+    float surfStripe=actualDepth+.046*sin(p.x*7.+p.y*5.7-uTime*2.3)+.053*waveA.x;
+    float surf=(.61*exp(-abs(surfStripe-.06)*17.)
+               + .40*exp(-abs(surfStripe-.235)*16.)
+               + .33*exp(-abs(surfStripe-.46)*14.))*clarity;
+    float foamTexture=mix(.28,1.,smoothstep(.26,.73,waveA.x+.26*waveB.x));
+    float foam=clamp(surf*foamTexture,0.,.86);
+    water=mix(water,vec3(.94,1.,.98),foam);
+
+    vec3 nightWater=mix(vec3(.014,.049,.10),vec3(.037,.129,.192),bathymetry);
+    nightWater=mix(nightWater,min(skyColor,vec3(.29,.40,.56)),fresnel*.83);
+    float lunar=max(dot(n,normalize(view+uMoonDir)),0.);
+    nightWater+=vec3(.42,.60,.91)*(.84*pow(lunar,165.)+.16*pow(lunar,33.))*glare;
+    nightWater=mix(nightWater,vec3(.31,.53,.63),foam*.39);
+    water=mix(water,nightWater,uNight);
+    water=mix(water,sky(-view,false),1.-exp(-dist*.00165));
+    fragColor=vec4(clamp(water,0.,1.),1.);
 }
 """
+
+
+FRAG_GLASS = b"""
+#version 330 core
+in vec2 vNdc;
+out vec4 fragColor;
+uniform sampler2D uScene;
+uniform vec2 uSize;
+uniform int uRegionCount;
+uniform float uNight;
+uniform vec4 uRegions[3];
+void main() {
+    vec2 pixel=gl_FragCoord.xy, uv=pixel/uSize;
+    for (int i=0; i<uRegionCount; ++i) {
+        vec4 r=uRegions[i];
+        vec2 rel=pixel-r.xy-r.zw*.5;
+        float radius=min(18.,min(r.z,r.w)*.34);
+        vec2 q=abs(rel)-r.zw*.5+radius;
+        float d=length(max(q,0.))+min(max(q.x,q.y),0.)-radius;
+        if (d>0.) continue;
+        vec2 normal=normalize(rel/(r.zw*r.zw)+vec2(.0001));
+        float lens=1.-smoothstep(0.,14.,-d);
+        vec2 bent=uv+(normal*(13.*lens-2.))/uSize;
+        vec2 blur=vec2(2.4)/uSize;
+        vec3 col=.48*texture(uScene,bent).rgb;
+        col+=.13*texture(uScene,bent+vec2(blur.x,0)).rgb;
+        col+=.13*texture(uScene,bent-vec2(blur.x,0)).rgb;
+        col+=.13*texture(uScene,bent+vec2(0,blur.y)).rgb;
+        col+=.13*texture(uScene,bent-vec2(0,blur.y)).rgb;
+        col.r=mix(col.r,texture(uScene,bent+1.6*lens/uSize).r,lens*.28);
+        col.b=mix(col.b,texture(uScene,bent-1.6*lens/uSize).b,lens*.38);
+        vec3 tint=mix(vec3(.43,.85,.93),vec3(.060,.23,.33),uNight);
+        col=mix(col,tint,.42);
+        col+=mix(vec3(.16,.27,.25),vec3(.019,.051,.07),uNight)*lens*.58;
+        fragColor=vec4(col,1.);
+        return;
+    }
+    discard;
+}
+"""
+
 
 VERT_ISLAND = b"""
 #version 330 core
@@ -227,7 +327,24 @@ uniform vec3 uHighlight;
 uniform float uHiAmount;
 uniform float uRotY;
 uniform float uNight;
+uniform sampler2D uShadow;
+uniform mat4 uLightViewProj;
+uniform bool uShadowEnabled;
 
+float shaded(vec3 world, float diffuse) {
+    if (!uShadowEnabled || diffuse < .05) return 1.;
+    vec3 shadow=(uLightViewProj*vec4(world,1.)).xyz*.5+.5;
+    if (min(shadow.x,shadow.y)<.003 || max(shadow.x,shadow.y)>.997
+        || shadow.z<0. || shadow.z>1.) return 1.;
+    vec2 stepSize=vec2(1.)/vec2(textureSize(uShadow,0));
+    float bias=max(.00115*(1.-diffuse),.00042);
+    float lit=0.;
+    for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
+        float blocker=texture(uShadow,shadow.xy+stepSize*vec2(x,y)).r;
+        lit+=step(shadow.z-bias,blocker);
+    }
+    return .39+.61*lit/9.;
+}
 float hash31(vec3 p) {
     p = fract(p*.1031);
     p += dot(p,p.yzx+33.33);
@@ -281,11 +398,12 @@ void main() {
     vec3 n = normalize(vec3(c*vNormalW.x+s*vNormalW.z,vNormalW.y,
                            -s*vNormalW.x+c*vNormalW.z));
     float dayDiff = max(dot(n,uSunDir),0.);
+    float directLight=shaded(vWorld,dayDiff);
     float moonDiff = max(dot(n,uMoonDir),0.);
     vec3 eye = normalize(uCamPos-vWorld);
     float rim = pow(1.-max(dot(n,eye),0.),3.);
     vec3 surface = vMaterial == 2 ? vec3(.20,.29,.31) : material(vLocal,n,vColor);
-    vec3 day = surface * (.49+.12*n.y+.66*dayDiff);
+    vec3 day = surface * (.48+.10*n.y+.77*dayDiff*directLight);
     day += vec3(.16,.15,.11)*rim*dayDiff;
     float fill = max(dot(n,normalize(vec3(.39,.42,.81))),0.);
     vec3 night = surface*vec3(.46,.57,.74)*(.62+.09*n.y+.43*moonDiff+.22*fill);
@@ -293,7 +411,8 @@ void main() {
     if (vMaterial == 3) {
         float bronzeSpec = pow(max(dot(n,normalize(eye+uSunDir)),0.),23.);
         float moonSpec = pow(max(dot(n,normalize(eye+uMoonDir)),0.),34.);
-        day += surface * (.26 * fill) + vec3(.20,.17,.11) * (.36*bronzeSpec+.23*rim);
+        float bounce=max(dot(n,normalize(vec3(-.49,.38,.78))),0.);
+        day += surface * (.31 * bounce) + vec3(.20,.17,.11) * (.36*bronzeSpec+.23*rim);
         night += vec3(.082,.107,.137) * (.28*moonSpec+.37*rim);
     }
     if (vMaterial == 2) {
@@ -362,6 +481,11 @@ class OceanRenderer:
     def __init__(self, width=1280, height=800):
         self.width, self.height = width, height
         self._isl_gl: dict[str, tuple[list, list]] = {}
+        self._target_size = (0, 0)
+        self._mesh_revision = 0
+        self._shadow_signature = None
+        self._light_vp = np.eye(4,dtype=np.float32)
+        self.shadow_size = 1536
 
     # ---------------- lifecycle ----------------
     def init_gl(self):
@@ -375,44 +499,53 @@ class OceanRenderer:
                                        compileShader(FRAG_SEA, GL_FRAGMENT_SHADER))
         self.prog_isl = compileProgram(compileShader(VERT_ISLAND, GL_VERTEX_SHADER),
                                        compileShader(FRAG_ISLAND, GL_FRAGMENT_SHADER))
+        self.prog_glass = compileProgram(compileShader(VERT_SKY, GL_VERTEX_SHADER),
+                                         compileShader(FRAG_GLASS, GL_FRAGMENT_SHADER))
+        for name in ("uScene", "uSize", "uRegionCount", "uNight", "uRegions[0]"):
+            setattr(self, "glass_" + name.split("[")[0],
+                    glGetUniformLocation(self.prog_glass, name))
+        self.reef_fbo, self.glass_fbo, self.shadow_fbo = glGenFramebuffers(3)
+        self.reef_color, self.reef_depth, self.glass_color, self.shadow_depth = glGenTextures(4)
+        self.prog_shadow = compileProgram(compileShader(VERT_ISLAND, GL_VERTEX_SHADER),
+                                          compileShader(b"#version 330 core\nvoid main() {}", GL_FRAGMENT_SHADER))
+        for name in ("uViewProj", "uScale", "uBase"):
+            setattr(self, "shadow_" + name, glGetUniformLocation(self.prog_shadow, name))
+        self._init_shadow_map()
         self._build_sea_grid()
         glEnable(GL_DEPTH_TEST)
         glEnable(GL_MULTISAMPLE)
         glCullFace(GL_BACK)
 
         for name in ("uViewProj", "uTime", "uCamPos", "uSunDir",
-                     "uCenter", "uReefCount", "uReefs[0]", "uLagoon", "uMoonDir", "uNight"):
+                     "uCenter", "uReefCount", "uReefs[0]", "uMoonDir", "uNight",
+                     "uReefColor", "uReefDepth", "uResolution", "uInvViewProj"):
             setattr(self, "sea_" + name.split("[")[0],
                     glGetUniformLocation(self.prog_sea, name.encode()))
         for name in ("uViewProj", "uScale", "uBase", "uSunDir", "uCamPos",
-                     "uHighlight", "uHiAmount", "uRotY", "uMoonDir", "uNight"):
+                     "uHighlight", "uHiAmount", "uRotY", "uMoonDir", "uNight",
+                     "uShadow", "uLightViewProj", "uShadowEnabled"):
             setattr(self, "isl_" + name,
                     glGetUniformLocation(self.prog_isl, name.encode()))
 
     def _build_sea_grid(self):
-        """Сетка океана из независимых треугольников (без индексов)."""
+        """Indexed grid prevents evaluating the swell per triangle corner."""
         t = np.linspace(-1., 1., 221, dtype=np.float32)
         xs = 36. * t + 584. * t**5
-        X, Z = np.meshgrid(xs, xs)
-        gx, gz = X.shape
-        i0 = np.arange(gx - 1)[:, None]
-        j0 = np.arange(gz - 1)[None, :]
-        a = (i0, j0)
-        b = (i0 + 1, j0)
-        c = (i0 + 1, j0 + 1)
-        d = (i0, j0 + 1)
-
-        def P(idx):
-            return np.stack([X[idx], Z[idx]], axis=-1)
-
-        tris = np.stack([P(a), P(c), P(b), P(a), P(d), P(c)], axis=2)
-        self.sea_verts = tris.reshape(-1, 2)
-        self.sea_count = len(self.sea_verts)
+        x, z = np.meshgrid(xs, xs)
+        self.sea_verts = np.ascontiguousarray(np.stack((x,z),axis=-1).reshape(-1,2))
+        side = len(xs)
+        a = np.arange(side**2, dtype=np.uint32).reshape(side,side)[:-1,:-1]
+        b, d = a+side, a+1
+        c = b+1
+        elements = np.ascontiguousarray(np.stack((a,c,b,a,d,c),axis=-1).reshape(-1))
+        self.sea_count = len(elements)
         self.sea_vao = glGenVertexArrays(1)
-        self.sea_vbo = glGenBuffers(1)
+        self.sea_vbo, self.sea_elements = glGenBuffers(2)
         glBindVertexArray(self.sea_vao)
         glBindBuffer(GL_ARRAY_BUFFER, self.sea_vbo)
         glBufferData(GL_ARRAY_BUFFER, self.sea_verts, GL_STATIC_DRAW)
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.sea_elements)
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, elements, GL_STATIC_DRAW)
         glEnableVertexAttribArray(0)
         set_vertex_attribute(0, 2, GL_FLOAT, GL_FALSE, 0, None)
         glBindVertexArray(0)
@@ -427,6 +560,7 @@ class OceanRenderer:
                 glDeleteVertexArrays(1, [vao])
                 glDeleteBuffers(len(vbos), vbos)
             del self._isl_gl[iid]
+            self._mesh_revision += 1
         for iid, meshes in island_meshes.items():
             if iid in self._isl_gl:
                 continue
@@ -448,26 +582,179 @@ class OceanRenderer:
                 glBindVertexArray(0)
                 entries.append((vao, len(V), vbos))
             self._isl_gl[iid] = (meshes, entries)
+            self._mesh_revision += 1
+
+    def _init_shadow_map(self):
+        draw = int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING))
+        read = int(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING))
+        glBindTexture(GL_TEXTURE_2D, self.shadow_depth)
+        for key in (GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER):
+            glTexParameteri(GL_TEXTURE_2D, key, GL_NEAREST)
+        for key in (GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T):
+            glTexParameteri(GL_TEXTURE_2D, key, GL_CLAMP_TO_EDGE)
+        size=self.shadow_size
+        glTexImage2D(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT24,size,size,0,
+                     GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,None)
+        glBindFramebuffer(GL_FRAMEBUFFER,self.shadow_fbo)
+        try:
+            glFramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,self.shadow_depth,0)
+            glDrawBuffer(GL_NONE)
+            glReadBuffer(GL_NONE)
+            status=glCheckFramebufferStatus(GL_FRAMEBUFFER)
+            if status != GL_FRAMEBUFFER_COMPLETE:
+                raise RuntimeError(f'OpenGL shadow buffer incomplete: {status:#x}')
+        finally:
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER,draw)
+            glBindFramebuffer(GL_READ_FRAMEBUFFER,read)
+
+    def _shadow_map(self, islands, scale_map, sun, draw):
+        if not islands:
+            return False
+        objects=[(i["id"],float(i["x"]),float(i["z"]),float(scale_map.get(i["id"],1.6)))
+                 for i in islands if i["id"] in self._isl_gl]
+        if not objects:
+            return False
+        signature=(self._mesh_revision,tuple(objects),tuple(sun))
+        if self._shadow_signature == signature:
+            return True
+
+        # Bounds cover the real geometry, including trees and monuments. A
+        # cached map is independent of the animated water and orbit camera.
+        loX=min(x-1.6*s for _,x,z,s in objects); hiX=max(x+1.6*s for _,x,z,s in objects)
+        loZ=min(z-1.6*s for _,x,z,s in objects); hiZ=max(z+1.6*s for _,x,z,s in objects)
+        height=2.2*max(s for _,x,z,s in objects)
+        center=np.array([(loX+hiX)*.5, height*.5, (loZ+hiZ)*.5])
+        span=max(hiX-loX,hiZ-loZ,height,3.)
+        lv=look_at(center+sun*(1.9*span), center, (0,1,0))
+        corners=np.array([(x,y,z,1.) for x in (loX,hiX) for y in (-2.,height)
+                          for z in (loZ,hiZ)])@lv.T
+        low, high=np.min(corners[:,:3],axis=0)-.35, np.max(corners[:,:3],axis=0)+.35
+        # View-space z points back towards the light; reverse it for depth.
+        scale=np.array([2.,2.,-2.])/(high-low)
+        ortho=np.eye(4,dtype=np.float32)
+        ortho[:3,:3]=np.diag(scale)
+        ortho[:3,3]=-scale*(high+low)*.5
+        self._light_vp=(ortho@lv).T.copy()
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,self.shadow_fbo)
+        try:
+            glViewport(0,0,self.shadow_size,self.shadow_size)
+            glEnable(GL_DEPTH_TEST)
+            glDisable(GL_CULL_FACE)  # double-sided, thin palm leaflets cast shadows
+            glEnable(GL_POLYGON_OFFSET_FILL)
+            glPolygonOffset(1.05,1.8)
+            glClear(GL_DEPTH_BUFFER_BIT)
+            glUseProgram(self.prog_shadow)
+            glUniformMatrix4fv(self.shadow_uViewProj,1,GL_FALSE,self._light_vp)
+            for iid,x,z,s in objects:
+                glUniform1f(self.shadow_uScale,s)
+                glUniform3f(self.shadow_uBase,x,-.05,z)
+                for vao,count,_ in self._isl_gl[iid][1]:
+                    glBindVertexArray(vao)
+                    glDrawArrays(GL_TRIANGLES,0,count)
+        finally:
+            glDisable(GL_POLYGON_OFFSET_FILL)
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER,draw)
+            self.set_viewport()
+        self._shadow_signature=signature
+        return True
+
+    # ---------------- framebuffer passes ----------------
+    def _size_targets(self, width, height, draw, read):
+        if self._target_size == (width, height):
+            return
+        glActiveTexture(GL_TEXTURE0)
+        try:
+            for texture, internal, pixel, dtype, filtering in (
+                (self.reef_color, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR),
+                (self.reef_depth, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, GL_NEAREST),
+                (self.glass_color, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR),
+            ):
+                glBindTexture(GL_TEXTURE_2D, texture)
+                for param in (GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER):
+                    glTexParameteri(GL_TEXTURE_2D, param, filtering)
+                for param in (GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T):
+                    glTexParameteri(GL_TEXTURE_2D, param, GL_CLAMP_TO_EDGE)
+                glTexImage2D(GL_TEXTURE_2D, 0, internal, width, height, 0, pixel, dtype, None)
+            for fbo, color, depth in (
+                (self.reef_fbo, self.reef_color, self.reef_depth),
+                (self.glass_fbo, self.glass_color, None),
+            ):
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0)
+                if depth is not None:
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0)
+                status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
+                if status != GL_FRAMEBUFFER_COMPLETE:
+                    raise RuntimeError(f'OpenGL framebuffer incomplete: {status:#x}')
+        finally:
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw)
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, read)
+        self._target_size = (width, height)
+
+    def _glass_pass(self, regions, night, draw, read):
+        w, h = self._target_size
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, draw)
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self.glass_fbo)
+        try:
+            glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST)
+        finally:
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw)
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, read)
+        glDisable(GL_DEPTH_TEST)
+        glDisable(GL_CULL_FACE)
+        glUseProgram(self.prog_glass)
+        glActiveTexture(GL_TEXTURE0)
+        glBindTexture(GL_TEXTURE_2D, self.glass_color)
+        glUniform1i(self.glass_uScene, 0)
+        glUniform1i(self.glass_uRegionCount, len(regions))
+        glUniform1f(self.glass_uNight, night)
+        glUniform2f(self.glass_uSize, w, h)
+        glUniform4fv(self.glass_uRegions, len(regions), np.asarray(regions, dtype=np.float32))
+        glBindVertexArray(self.sky_vao)
+        glDrawArrays(GL_TRIANGLES, 0, 3)
+        glBindVertexArray(0)
+        glEnable(GL_DEPTH_TEST)
 
     # ---------------- frame ----------------
     def render(self, time_s, cam_eye, cam_target, islands, selected_id,
-               scale_map, rot_map, highlight_ids=(), *, lagoon=False, night=0.):
-        glClearColor(0.55, 0.75, 0.88, 1.0)
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+               scale_map, rot_map, highlight_ids=(), *, lagoon=False, night=0.,
+               glass_regions=()):
+        """Draw refracted seabed, open sea and land into the caller's framebuffer.
 
-        vp = (perspective(math.radians(55), self.width / max(self.height, 1),
-                          0.1, 850.0)
+        Glass rectangles are normalized relative to the map widget, not
+        the main window. Their origin is at top left.
+        """
+        draw = int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING))
+        read = int(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING))
+        w, h = self.width, self.height
+        self._size_targets(w, h, draw, read)
+        vp = (perspective(math.radians(55), w / max(h, 1), .1, 850.)
               @ look_at(cam_eye, cam_target, (0, 1, 0)))
-        sun = np.array([-0.42, 0.86, -0.29] if lagoon else [-0.56, 0.11, -0.82], dtype=np.float32)
+        sun = np.array([.49, .81, -.29] if lagoon else [-.56, .11, -.82], dtype=np.float32)
         sun /= np.linalg.norm(sun)
         moon = np.array([-.31, .23, -.92], dtype=np.float32)
         moon /= np.linalg.norm(moon)
         night = max(0., min(float(night), 1.))
+        vp_gl, inverse = vp.T.copy(), np.linalg.inv(vp).T.copy()
+        shadow = night < .999 and self._shadow_map(islands, scale_map, sun, draw)
+        draw_args = (vp_gl, sun, moon, night, cam_eye, islands,
+                     selected_id, scale_map, rot_map, highlight_ids, shadow)
+        # Pre-render the island scene into independently sampleable color and
+        # depth. Water can see the real sloping reef and rocks, not just a tint.
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self.reef_fbo)
+        try:
+            glClearColor(0., 0., 0., 0.)
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+            self._render_islands(*draw_args)
+        finally:
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw)
 
+        glClearColor(.55, .75, .88, 1.)
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         glDisable(GL_DEPTH_TEST)
         glDisable(GL_CULL_FACE)
         glUseProgram(self.prog_sky)
-        glUniformMatrix4fv(self.sky_uInvViewProj, 1, GL_FALSE, np.linalg.inv(vp).T.copy())
+        glUniformMatrix4fv(self.sky_uInvViewProj, 1, GL_FALSE, inverse)
         glUniform3f(self.sky_uCamPos, *cam_eye)
         glUniform3f(self.sky_uSunDir, *sun)
         glUniform3f(self.sky_uMoonDir, *moon)
@@ -477,9 +764,15 @@ class OceanRenderer:
 
         glEnable(GL_DEPTH_TEST)
         glUseProgram(self.prog_sea)
-        vp_gl = vp.T.copy()
         glUniformMatrix4fv(self.sea_uViewProj, 1, GL_FALSE, vp_gl)
-        glUniform1i(self.sea_uLagoon, lagoon)
+        glUniformMatrix4fv(self.sea_uInvViewProj, 1, GL_FALSE, inverse)
+        glUniform2f(self.sea_uResolution, w, h)
+        for unit, name, tex in ((0, self.sea_uReefColor, self.reef_color),
+                                (1, self.sea_uReefDepth, self.reef_depth)):
+            glActiveTexture(GL_TEXTURE0 + unit)
+            glBindTexture(GL_TEXTURE_2D, tex)
+            glUniform1i(name, unit)
+        glActiveTexture(GL_TEXTURE0)
         glUniform1f(self.sea_uTime, time_s)
         glUniform3f(self.sea_uCamPos, *cam_eye)
         glUniform3f(self.sea_uSunDir, *sun)
@@ -487,16 +780,29 @@ class OceanRenderer:
         glUniform1f(self.sea_uNight, night)
         glUniform2f(self.sea_uCenter, round(cam_eye[0]), round(cam_eye[2]))
         nearby = sorted(islands, key=lambda i: math.hypot(i["x"]-cam_eye[0], i["z"]-cam_eye[2]))[:16]
-        reefs = [(i["x"], i["z"], scale_map.get(i["id"], 1.6)*.98) for i in nearby]
+        reefs = [(i["x"], i["z"], scale_map.get(i["id"], 1.6)*.96) for i in nearby]
         glUniform1i(self.sea_uReefCount, len(reefs))
         if reefs:
             glUniform3fv(self.sea_uReefs, len(reefs), np.asarray(reefs, dtype=np.float32))
         glBindVertexArray(self.sea_vao)
-        glDrawArrays(GL_TRIANGLES, 0, self.sea_count)
+        glDrawElements(GL_TRIANGLES, self.sea_count, GL_UNSIGNED_INT, None)
+        self._render_islands(*draw_args)
 
-        # ---- islands ----
+        regions = [(x*w, (1-y-rh)*h, rw*w, rh*h) for x,y,rw,rh in glass_regions[:3]
+                   if rw > 0 and rh > 0]
+        if regions:
+            self._glass_pass(regions, night, draw, read)
+
+    def _render_islands(self, vp_gl, sun, moon, night, cam_eye, islands,
+                        selected_id, scale_map, rot_map, highlight_ids, shadow):
         glEnable(GL_CULL_FACE)
         glUseProgram(self.prog_isl)
+        glActiveTexture(GL_TEXTURE2)
+        glBindTexture(GL_TEXTURE_2D,self.shadow_depth)
+        glUniform1i(self.isl_uShadow,2)
+        glActiveTexture(GL_TEXTURE0)
+        glUniform1i(self.isl_uShadowEnabled,shadow)
+        glUniformMatrix4fv(self.isl_uLightViewProj,1,GL_FALSE,self._light_vp)
         glUniformMatrix4fv(self.isl_uViewProj, 1, GL_FALSE, vp_gl)
         glUniform3f(self.isl_uSunDir, *sun)
         glUniform3f(self.isl_uMoonDir, *moon)
@@ -509,9 +815,8 @@ class OceanRenderer:
             if not cached:
                 continue
             s = scale_map.get(isl["id"], 1.6)
-            bob = math.sin(time_s * 0.9 + isl["x"] * 0.7 + isl["z"] * 0.5) * 0.03
             glUniform1f(self.isl_uScale, s)
-            glUniform3f(self.isl_uBase, isl["x"], bob - 0.05, isl["z"])
+            glUniform3f(self.isl_uBase, isl["x"], -.05, isl["z"])
             glUniform1f(self.isl_uRotY, rot_map.get(isl["id"], 0.0))
             amt = 1.0 if isl["id"] == selected_id else 0.0
             if not amt and isl["id"] in highlight_ids:
