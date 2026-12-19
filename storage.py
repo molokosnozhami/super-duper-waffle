@@ -309,10 +309,23 @@ class Store:
 
     def folder_catalog(self, folder=''):
         folder = normalise_folder(folder)
-        for note in self.islands:
-            if (note.get('folder') or '') == folder and note.get('kind') == 'catalog':
-                return note
-        return None
+        catalogs = (note for note in self.islands
+                    if (note.get('folder') or '') == folder and note.get('kind') == 'catalog')
+        return min(catalogs, key=lambda n: (n['created'], n['id']), default=None)
+
+    def recenter_catalog(self, folder=''):
+        from layout import catalogue_position
+
+        hub = self.folder_catalog(folder)
+        if hub is None:
+            return
+        peers = [note for note in self.islands if note is not hub
+                 and (note.get('folder') or '') == folder]
+        x, z = catalogue_position(hub, peers)
+        if not (abs(hub['x'] - x) <= 1e-8 and abs(hub['z'] - z) <= 1e-8):
+            # Geography is derived metadata, not an edit to the note.
+            self._write({**hub, 'x': x, 'z': z})
+            hub.update(x=x, z=z)
 
     def ensure_folder_catalog(self, folder=''):
         folder = normalise_folder(folder)
@@ -437,6 +450,11 @@ class Store:
                     self._write({**note, 'content': content})
                     note['content'] = content
             self._ensure_colors()
+            for folder in dict.fromkeys(note.get('folder') or '' for note in self.islands):
+                try:
+                    self.recenter_catalog(folder)
+                except OSError:
+                    pass  # Keep a read-only notebook usable.
             # Normalise: sand colour belongs to the archipelago, not the island.
             dirty = []
             for note in self.islands:
@@ -556,6 +574,7 @@ class Store:
                     created=now, modified=now)
         self._write(note)
         self.islands.append(note)
+        self.recenter_catalog(folder)
         if kind == 'catalog' and structure and structure != 'none':
             self.set_folder_structure(folder, structure)
         return note
@@ -632,7 +651,12 @@ class Store:
         if new_path != old_path and old_assets.is_dir():
             # The new note is committed. A failed cleanup only leaves a safe copy.
             shutil.rmtree(old_assets, ignore_errors=True)
+        previous_folder = note.get('folder') or ''
         note.update(updated)
+        if {'x', 'z', 'kind', 'folder', 'content'} & changes.keys():
+            self.recenter_catalog(previous_folder)
+            if folder_now != previous_folder:
+                self.recenter_catalog(folder_now)
         # Keep colours in sync across the archipelago when a note moves/loads.
         if 'folder' in changes or 'color' in changes:
             for other in self.islands:
@@ -660,6 +684,7 @@ class Store:
         self._paths.pop(iid, None)
         # Keep attachments for manual recovery; hidden directories are not archipelagos.
         self.islands.remove(note)
+        self.recenter_catalog(note.get('folder') or '')
         return True
 
     def get(self, iid):

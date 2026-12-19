@@ -9,7 +9,7 @@ from pathlib import Path
 
 try:
     import numpy as np
-    from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
+    from PyQt6.QtCore import QPointF, QRectF, QSettings, Qt, QTimer, QUrl
     from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QIcon,
                              QImage, QKeySequence, QLinearGradient, QPainter, QPen,
                              QPixmap, QShortcut, QSurfaceFormat, QTextDocument)
@@ -18,7 +18,7 @@ try:
                                  QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
                                  QFileDialog, QPlainTextEdit, QPushButton, QStackedWidget, QTextBrowser,
                                  QToolButton, QVBoxLayout, QWidget)
-    from renderer import OceanRenderer, look_at, perspective
+    from renderer import OceanRenderer, look_at, pack_island_mesh, perspective
 except ImportError as exc:
     if __name__ != '__main__':
         raise
@@ -84,6 +84,8 @@ class Lagoon(QOpenGLWidget):
         self.folder_filter = None
         self.phase = 0.
         self.paused = False
+        self.night = False
+        self.night_factor = 0.
         self.last = time.monotonic()
         self.target = np.zeros(3)
         self.distance = 33.
@@ -102,10 +104,27 @@ class Lagoon(QOpenGLWidget):
 
     def tick(self):
         now = time.monotonic()
-        if not self.paused and self.isVisible():
-            self.phase += min(now - self.last, .09)
-            self.update()
+        elapsed = max(0., min(now - self.last, .09))
         self.last = now
+        if not self.isVisible():
+            return
+        target = float(self.night)
+        transitioning = self.night_factor != target
+        if transitioning:
+            step = 1.65 * elapsed
+            self.night_factor += max(-step, min(step, target-self.night_factor))
+            if abs(target - self.night_factor) < .001:
+                self.night_factor = target
+        if not self.paused:
+            self.phase += elapsed
+        if transitioning or not self.paused:
+            self.update()
+
+    def set_night(self, enabled, immediate=False):
+        self.night = bool(enabled)
+        if immediate or not self.isVisible():
+            self.night_factor = float(self.night)
+        self.update()
 
     def initializeGL(self):
         try:
@@ -184,7 +203,7 @@ class Lagoon(QOpenGLWidget):
                                             content_len=content_len)
                     # These local meshes share their transform, so keep one
                     # draw call and one VAO per island.
-                    self.meshes[iid] = sig, [tuple(np.concatenate(arrays) for arrays in zip(*pieces))]
+                    self.meshes[iid] = sig, [pack_island_mesh(pieces)]
                 batch[iid] = self.meshes[iid]
             self.meshes = batch
             self.renderer.upload_islands({iid: item[1] for iid, item in batch.items()})
@@ -201,7 +220,8 @@ class Lagoon(QOpenGLWidget):
         glDisable(GL_BLEND)
         glDepthMask(GL_TRUE)
         glColorMask(True, True, True, True)
-        self.renderer.render(self.phase, eye, self.target, islands, self.host.selected, self.scales, {}, lagoon=True)
+        self.renderer.render(self.phase, eye, self.target, islands, self.host.selected,
+                             self.scales, {}, lagoon=True, night=self.night_factor)
         vp = perspective(FOV, self.renderer.width/self.renderer.height, .1, 850.) @ look_at(eye, self.target, (0,1,0))
         glUseProgram(0)
         self.view_projection = vp
@@ -220,7 +240,7 @@ class Lagoon(QOpenGLWidget):
         self.drag = which, start, event.position()
         if which == Qt.MouseButton.RightButton:
             self.yaw -= delta.x()*.006
-            self.pitch = min(1.52,max(.82,self.pitch+delta.y()*.006))
+            self.pitch = min(1.52,max(.19,self.pitch+delta.y()*.006))
         elif (event.position()-start).manhattanLength() > 5:
             s = self.distance / max(self.height(), 1)
             c, a = math.cos(self.yaw), math.sin(self.yaw)
@@ -775,9 +795,11 @@ class NotePane(QWidget):
 
 
 class Window(QMainWindow):
-    def __init__(self, store):
+    def __init__(self, store, display_settings=None):
         super().__init__()
         self.store = store
+        self.display_settings = (QSettings('Ocean Notes', 'Ocean Notes')
+                                 if display_settings is None else display_settings)
         self.selected = None
         self.editor = None
         self.setWindowTitle('Ocean Notes')
@@ -806,6 +828,11 @@ class Window(QMainWindow):
         rail.addWidget(button('▦    Упорядочить', self.arrange_islands, rail=True))
         self.motion = button('Ⅱ    Остановить волны', self.pause, rail=True)
         rail.addWidget(self.motion)
+        self.night_switch = button('☾    Ночь', self.toggle_night, rail=True)
+        self.night_switch.setCheckable(True)
+        self.night_switch.setAccessibleName('Ночной режим лагуны')
+        self.night_switch.setToolTip('Сменить день и ночь на карте')
+        rail.addWidget(self.night_switch)
         rail.addWidget(button('?    Управление', self.help, rail=True))
         rail.addStretch()
         self.status = QLabel('')
@@ -835,6 +862,10 @@ class Window(QMainWindow):
         content.addWidget(tools)
         self.stack = QStackedWidget()
         self.lagoon = Lagoon(self)
+        night = self.display_settings.value('lagoon/night', False, type=bool)
+        self.night_switch.setChecked(night)
+        self.night_switch.setText('☀    День' if night else '☾    Ночь')
+        self.lagoon.set_night(night, immediate=True)
         self.stack.addWidget(self.lagoon)
         content.addWidget(self.stack,1)
         columns.addWidget(right,1)
@@ -895,12 +926,20 @@ class Window(QMainWindow):
         self.lagoon.paused = not self.lagoon.paused
         self.motion.setText('▷    Включить волны' if self.lagoon.paused else 'Ⅱ    Остановить волны')
 
+    def toggle_night(self, enabled):
+        self.lagoon.set_night(enabled)
+        self.night_switch.setText('☀    День' if enabled else '☾    Ночь')
+        self.display_settings.setValue('lagoon/night', enabled)
+        if enabled:
+            self.status.setText('Ночь. Опустите камеру правой кнопкой, чтобы увидеть небо.')
+
     def help(self):
         QMessageBox.information(
             self, 'Управление',
             'Клик по карточке открывает заметку.\n'
             'Перетаскивание — перемещение камеры.\n'
-            'Правая кнопка — поворот. Колесо — масштаб.\n'
+            'Правая кнопка — поворот и наклон. Колесо — масштаб.\n'
+            '«Ночь» меняет освещение, воду и небо; «День» возвращает дневной вид.\n'
             'Ctrl+N — новая заметка, Ctrl+F — поиск.\n\n'
             'Каждая директория — архипелаг со своим цветом песка.\n'
             'В редакторе можно включить «Главный остров» и выбрать\n'
