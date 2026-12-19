@@ -1,8 +1,6 @@
 """Markdown file metadata and safe rendering helpers."""
 import json
 import re
-from html.parser import HTMLParser
-from urllib.parse import urlsplit
 
 FONTS = {'Sans': 'DejaVu Sans', 'Serif': 'DejaVu Serif', 'Mono': 'DejaVu Sans Mono'}
 FIELD = re.compile(r'[A-Za-z_][\w-]*', re.ASCII)
@@ -16,129 +14,6 @@ TASK = re.compile(r'^(\s*)[-*+] \[([ xX])\] +(.*)$')
 BULLET = re.compile(r'^(\s*)[-*+] +(.*)$')
 QUOTE = re.compile(r'^\s*> ?(.*)$')
 RULE = re.compile(r'^\s*(?:-{3,}|\*{3,}|_{3,})\s*$')
-_ALLOWED_TAGS = {'a', 'abbr', 'b', 'blockquote', 'br', 'code', 'del', 'div',
-                 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img',
-                 'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'sub', 'sup',
-                 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'u', 'ul'}
-_ALLOWED_ATTRS = {'a': {'href', 'title'}, 'img': {'src', 'alt', 'title', 'width', 'height'},
-                  'td': {'align'}, 'th': {'align'}, 'ol': {'start'},
-                  'li': {'class'}, 'span': {'style'}, 'code': {'class'},
-                  'pre': {'class'}}
-_ALLOWED_STYLES = {'color', 'font-family', 'font-size', 'font-weight', 'font-style',
-                   'text-decoration', 'text-align', 'background-color', 'white-space'}
-
-
-def _safe_url(value, *, image=False):
-    value = value.strip()
-    parsed = urlsplit(value)
-    if parsed.scheme.lower() in {'http', 'https', 'mailto'}:
-        return value
-    if not parsed.scheme and not value.startswith('//'):
-        return value
-    if image and parsed.scheme.lower() == 'data' and value.lower().startswith('data:image/'):
-        return value
-    return ''
-
-
-class _Sanitizer(HTMLParser):
-    """Keep common Markdown HTML while dropping executable content and URLs."""
-    VOID = {'br', 'hr', 'img'}
-
-    def __init__(self):
-        super().__init__(convert_charrefs=False)
-        self.parts = []
-        self.drop_depth = 0
-
-    def handle_starttag(self, tag, attrs):
-        tag = tag.lower()
-        if tag in {'script', 'style', 'iframe', 'object', 'embed', 'svg', 'math'}:
-            self.drop_depth += 1
-            return
-        if self.drop_depth or tag not in _ALLOWED_TAGS:
-            return
-        clean = []
-        for key, value in attrs:
-            key = key.lower()
-            if key.startswith('on') or key not in _ALLOWED_ATTRS.get(tag, set()) or value is None:
-                continue
-            if key in {'href', 'src'}:
-                value = _safe_url(value, image=(tag == 'img' and key == 'src'))
-                if not value:
-                    continue
-            elif key == 'style':
-                styles = []
-                for declaration in value.split(';'):
-                    name, colon, item = declaration.partition(':')
-                    name, item = name.strip().lower(), item.strip()
-                    if (colon and name in _ALLOWED_STYLES and not re.search(r'url\s*\(|expression|[<>]', item, re.I)
-                            and len(item) < 120):
-                        styles.append(f'{name}:{item}')
-                if not styles:
-                    continue
-                value = ';'.join(styles)
-            elif key == 'class':
-                value = ' '.join(re.findall(r'[\w-]{1,40}', value)[:8])
-                if not value:
-                    continue
-            else:
-                value = value[:256]
-            clean.append(f' {key}="{value.replace("&", "&amp;").replace(chr(34), "&quot;")}"')
-        self.parts.append(f'<{tag}{"".join(clean)}>')
-
-    def handle_endtag(self, tag):
-        tag = tag.lower()
-        if tag in {'script', 'style', 'iframe', 'object', 'embed', 'svg', 'math'}:
-            self.drop_depth = max(0, self.drop_depth - 1)
-            return
-        if not self.drop_depth and tag in _ALLOWED_TAGS and tag not in self.VOID:
-            self.parts.append(f'</{tag}>')
-
-    def handle_data(self, data):
-        if not self.drop_depth:
-            self.parts.append(data.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;'))
-
-    def handle_entityref(self, name):
-        if not self.drop_depth:
-            self.parts.append(f'&{name};')
-
-    def handle_charref(self, name):
-        if not self.drop_depth:
-            self.parts.append(f'&#{name};')
-
-    def result(self):
-        return ''.join(self.parts)
-
-
-def render_markdown(source):
-    """Render GitHub-style Markdown using Qt and sanitize generated HTML.
-
-    Qt is the existing GUI dependency and supports tables, tasks, fenced code,
-    strikethrough, links and embedded Markdown HTML. Raw HTML is parsed as markup,
-    but unsafe elements, attributes, and URL schemes are removed before display.
-    """
-    from PyQt6.QtGui import QTextDocument
-    document = QTextDocument()
-    document.setMarkdown(source, QTextDocument.MarkdownFeature.MarkdownDialectGitHub)
-    sanitizer = _Sanitizer()
-    sanitizer.feed(document.toHtml())
-    sanitizer.close()
-    return sanitizer.result()
-
-
-def markdown_completion(prefix):
-    """Return common Markdown starters for a lightweight completion menu."""
-    if prefix.startswith('#'):
-        return [f'{"#" * n} Заголовок {n}' for n in range(1, 7)]
-    if prefix.startswith('>'):
-        return ['> Цитата']
-    if prefix.startswith('-'):
-        return ['- Пункт списка', '- [ ] Задача']
-    if prefix.startswith('`'):
-        return ['```python\nкод\n```']
-    if prefix.startswith('|'):
-        return ['| Столбец 1 | Столбец 2 |\n| --- | --- |\n| Значение | Значение |']
-    return []
-
 
 def preview_line(line):
     """Classify one Markdown line for the lightweight, inert preview.

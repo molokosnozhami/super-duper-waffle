@@ -1,59 +1,67 @@
 # Ocean Notes
 
-A desktop notebook where each note is an island. Explore a 3D ocean with clear turquoise shallows, moving waves, and sunlight on the water, or use the lightweight 2D map. Both views share the same notes and editor.
+Заметки как острова в океане. Карта Qt показывает лагуну с живыми волнами, коралловым мелководьем, тропическими берегами и меняющимся освещением. Вода преломляет подводный рельеф, а стеклянные панели слегка искажают сцену под собой.
 
-## Run on EndeavourOS
+## Запуск на EndeavourOS
 
-From the `workspace` folder:
+Нужны Python и драйвер с поддержкой OpenGL 3.3+. Из корня репозитория:
 
 ```bash
+sudo pacman -S --needed python libxcb xcb-util-cursor libxkbcommon-x11
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 bash start-ocean-notes.sh
 ```
 
-You need Python and Tk. On a fresh EndeavourOS install:
+Если используете Wayland и запускаете приложение через XWayland, установите также `xorg-xwayland`. При обновлении существующей установки повторите шаг установки зависимостей внутри `.venv`. Вариант запуска с `--2d` больше не поддерживается.
+
+Чтобы впервые попробовать 3D с демонстрационными островами и не открывать свои заметки, вместо обычного запуска используй временное хранилище:
 
 ```bash
-sudo pacman -S --needed python tk
+demo=$(mktemp -d) && XDG_DATA_HOME="$demo" bash start-ocean-notes.sh
 ```
 
-The default view is a single desktop window with an interactive 3D lagoon. It needs PyQt6, graphics drivers with OpenGL 3.3 or newer, and the project’s Python dependencies. Install Qt and XWayland on EndeavourOS if they are not already installed:
+## Редактор
+
+Нажмите на остров, чтобы открыть его заметку. **Ctrl+N** создаёт заметку, **Ctrl+F** ищет по карте. **F1** открывает справку. В редакторе **Ctrl+S** сохраняет, **Ctrl+F** ищет в тексте. Закрытие заметки тоже сохраняет изменения.
+
+В редакторе **Ctrl+Enter** переключает исходный Markdown и предпросмотр, **Esc** возвращает на карту. Поиск находится сверху, а создание острова, фильтр и масштаб — на плавающей панели снизу. Кнопка «Вписать острова» возвращает обзор сверху.
+
+Пишите прямо в Markdown или используйте панель форматирования. Редактор понимает CommonMark с расширениями в стиле GitHub: заголовки, выделение, зачёркивание, списки и задачи, цитаты, ссылки, изображения, таблицы, код и сноски. Предпросмотр не исполняет введённый HTML и не загружает изображения из интернета. «Вставить изображение из файла» копирует его в скрытую папку вложений архипелага: вложение остаётся с ней при переносе между архипелагами. Ссылки на внешние изображения сохраняются в Markdown, но сами картинки не открываются автоматически. Цвет и шрифт, заданные встроенными кнопками, сохраняются как ограниченные HTML-стили.
+
+## День и ночь
+
+Кнопка **Ночь** в боковой панели включает лунное освещение, звёзды, отражение на воде и подсветку окон. Вместе с картой меняются цвет стеклянных панелей, карточек и редактора. **День** возвращает дневной вид. Выбор запоминается. Чтобы увидеть небо, немного опустите камеру, перетаскивая карту с зажатой правой кнопкой мыши.
+
+## Главные острова и архипелаги
+
+**+ Архипелаг** создаёт главный остров с бухтами, слоистыми скалами, террасами и мощёной площадью. Главный остров находится в геометрическом центре остальных островов своего архипелага и пересчитывает позицию при их добавлении, удалении или переносе. Если кроме него всего один остров, между ними остаётся зазор, чтобы оба были видны. Базовый линейный размер главного острова в 2,5 раза больше обычного острова. В редакторе главного острова выберите усадьбу, избу, замок, башню, небоскрёб или бронзовую статую В. И. Ленина в длинном пальто, с вытянутой правой рукой и гранитным постаментом.
+
+Островы линейно увеличиваются на 5% за 1000 символов Markdown: например, 2000 символов дают +10%. У главного острова учитывается текст всех заметок в его архипелаге, включая его собственный; у обычного острова только его текст. Детали ландшафта растут вместе с островом, а число растений постепенно увеличивается до предела, чтобы не перегружать карту.
+
+**Связан с главным островом** рисует связь между островами. Удаление главного острова убирает связь, но не удаляет связанные заметки. **Упорядочить** собирает острова по архипелагам. **Песок архипелага** меняет общий оттенок пляжей.
+
+## Файлы
+
+Каждая заметка хранится в отдельном файле `<id>.md` прямо в общей папке архипелага. Вложения — в скрытой папке `.assets`, отдельно от Markdown-файлов:
+
+```text
+~/.local/share/ocean-notes/notes/
+  <архипелаг>/
+    <id>.md
+    .assets/
+      <id>/
+```
+
+Заметки без архипелага лежат прямо в `notes/`. Если задан `XDG_DATA_HOME`, путь начинается с `$XDG_DATA_HOME/ocean-notes/`. При обновлении заметки из прежних папок `<id>.note/` переносятся в общую папку архипелага вместе с вложениями. Старый `islands.json`, если он есть, сохраняется как резервная копия. Перед обновлением или откатом сделайте копию папки данных.
+
+При ручном редактировании закройте приложение и не меняйте блок метаданных между `---` в начале файла. Его значения записаны в синтаксисе JSON.
+
+## Тесты
 
 ```bash
-sudo pacman -S --needed python-pyqt6 xorg-xwayland
+.venv/bin/python -m unittest discover -v
+bash -n start-ocean-notes.sh
+# На Linux с Mesa EGL: реальные кадры, тени и стекло с 4× MSAA без оконной системы.
+.venv/bin/python -m tools.check_renderer_egl
 ```
-
-Then install the Python dependencies into a local virtual environment:
-
-```bash
-python3 -m venv .venv
-```
-
-```bash
-.venv/bin/python -m pip install -r ocean_notes/requirements-3d.txt
-```
-
-The launcher automatically uses `.venv` for 3D if it exists. If 3D cannot start, it prints the reason and falls back to 2D. To choose 2D directly:
-
-```bash
-bash start-ocean-notes.sh --2d
-```
-
-## Work with notes
-
-Click a card to open its note, or press **Ctrl+N** to create one. **Ctrl+F** focuses search; **Enter** opens the first match. Drag to pan, right-drag to orbit, and scroll to zoom. Pause the waves from the sidebar. Press **F1** for controls.
-
-In the editor, select text, then use **Курсив** (italic), **Шрифт** (font), and **Цвет текста** (text color). **Просмотр** switches to the formatted preview, and **Редактировать** returns to Markdown source. Headings, bold, italic, inline code, lists, task lists, quotes and horizontal rules are previewed. **Ctrl+S** saves; **Esc** or closing the editor saves and exits. Fonts and colors are stored in limited inline HTML spans; other Markdown readers may hide those styles. Standard Markdown italics and plain text remain readable. Raw HTML is not run in the preview.
-
-## Archipelagos and catalogs
-
-Notes can be grouped into archipelago directories. Use **Новый архипелаг** (or the **+** button in the editor) to create one; the destination selector controls where a new island is placed. Creating an archipelago also creates its **catalog note** — the main island placed at the center of that archipelago.
-
-Islands from one directory are packed close together, while different directories are spread apart. **Упорядочить** rebuilds that layout at any time.
-
-Each archipelago has its own sand color (shared by all its islands). Pick a pastel shade or a custom color from **Песок архипелага** in the editor.
-
-A catalog is the main note of an archipelago: it is a big island (2–3× larger) in the center. In the editor you can choose a structure for it: manor, izba, castle, tower, skyscraper, or a stone statue of V. I. Lenin. Island size and richness grow with note content (+5% per 1000 characters).
-
-A subordinate note selects its catalog in **Подчинён каталогу**, which draws a visible tether line to the catalog. Deleting a catalog keeps its subordinate notes and simply removes the link.
-
-Notes are stored in `~/.local/share/ocean-notes/notes/` (or `$XDG_DATA_HOME/ocean-notes/notes/` if set), each as a UTF-8 `.md` file under its archipelago directory. Keep the top `---` metadata block intact when editing a file outside the app; its values use JSON syntax. Archipelago colors live in `archipelagos.json` beside the notes folder. Existing notes are migrated automatically and the old `islands.json` is left untouched as a backup. Close the app before editing the files externally or starting another instance.
